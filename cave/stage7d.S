@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Tenno6
 # Stage 7d cave = the cleared 7b cave (stage7b.bin de231755) + the 125-row GPS table (SPEC-7d.md D1-D7): table match,
 #   duplicate-pair prefix scan, no normal-path store, table identity, mute end checks + codes. Built from a verbatim copy.
 # Stage 7b cave = the cleared 6c cave (stage6c.S, sha fd7d4a58) + cave-owned heartbeat + clip-in-say_seq (SPEC-7b-cave.md). Built from a verbatim copy.

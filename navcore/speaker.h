@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* Clip playback policy (navproto/audio.py SimSink): one clip at a time, one waiting slot, a newer
  * callout of the same or higher priority replaces the waiting one, waiting callouts older than
  * MAX_WAIT s are dropped (except arrival / status). Busy time = the clip's catalogue duration.

@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* Announcement scheduler: when to say what (navproto/announcer.py). */
 #ifndef ANNOUNCER_H
 #define ANNOUNCER_H

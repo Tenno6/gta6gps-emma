@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* Road graph over a navgraph.bin image (layout: navproto/build_cache.py), plus a bucket grid. */
 #ifndef NAVGRAPH_H
 #define NAVGRAPH_H

@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* main.c -- Emma on the console (SPEC-9 4): one instance, wait for the game, arm, main loop, restore. */
 #include "emma.h"
 #include "embed.h"

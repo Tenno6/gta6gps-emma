@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* Map matcher: position + heading + z -> directed edge, with hysteresis (navproto/matcher.py). */
 #ifndef MATCHER_H
 #define MATCHER_H

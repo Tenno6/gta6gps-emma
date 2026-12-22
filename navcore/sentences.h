@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* sentences.h -- the sentence selector of census/stage8/nav8.py (class Sentences) over the two Emma manifests. */
 #ifndef SENTENCES_H
 #define SENTENCES_H

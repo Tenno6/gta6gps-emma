@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* emma.h -- shared declarations of the stage 9 host (SPEC-9). C99, one thread, big buffers static (small PS5 stacks). */
 #ifndef EMMA_H
 #define EMMA_H

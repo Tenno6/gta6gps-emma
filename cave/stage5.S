@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Tenno6
 # Stage 5 -- ABI-correct wrapper + ver gate + 2048-ENTRY HASH TABLE (bounded linear probe),
 #   keyed on the FULL 64-bit wave-player pointer (wp).
 #

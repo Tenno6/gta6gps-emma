@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* gameline.h -- C port of census/stage8/gameline.py (d9e02b5e): the geometry half (D2-D6). LineNavigator is in linebrain.c.
  * Everything is allocated by gl_new(); nothing here allocates afterwards. */
 #ifndef GAMELINE_H

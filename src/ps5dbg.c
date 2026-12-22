@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* ps5dbg.c -- ps5debug-NG client: the protocol of ingame-audio/inject.py PS5DebugRW, plus the write gate (SPEC-9 2). */
 #include "emma.h"
 #include <arpa/inet.h>

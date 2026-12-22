@@ -46,7 +46,24 @@ Every write to the game goes through one function that only allows our own memor
 `make linux` builds the same program for a PC. `./build.sh` builds the payload with [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk). Both need `navgraph.bin` and `rows7d.bin`, a small table that identifies the game's GPS lines. It comes from game data, so it is not in this repository. Comments in the code that mention a SPEC or a probe refer to unpublished design notes.
 
 ## Credits
-- Voice made with [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M), voice `bf_emma` (Apache License 2.0). No game audio is included.
-- [ps5debug-NG](https://github.com/Pharaoh2k/ps5debug-NG) and [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk).
+Emma builds on other people's work. Thank you.
 
-Not affiliated with or endorsed by Rockstar Games or Take-Two Interactive.
+**Used to build and run her**
+- [ps5debug-NG](https://github.com/Pharaoh2k/ps5debug-NG) by Pharaoh2k (GPL-3.0): the debug server Emma talks to. It builds on ps5debug by Ctn and SiSTRo and on ps4debug by jogolden, who created the protocol.
+- [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk) by John Törnblom and contributors (GPL-3.0): builds the payload.
+
+**Emma's voice**
+- [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) by hexgrad, voice `bf_emma` (Apache-2.0).
+- [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) by thewh1teagle (MIT): runs the voice model.
+
+**Research**
+- [SixNG](https://github.com/holdmysocks/SixNG) by holdmysocks (GPL-3.0): read the road network and street names.
+- [LeonidasMap](https://github.com/Cowboy9793/LeonidasMap) by Cowboy9793: its settings file showed where the game keeps the waypoint. None of its code is used.
+- [fbritoferreira/gta6](https://github.com/fbritoferreira/gta6): its community road map was used in early route tests. None of its data is included.
+
+Written with the help of [Claude Code](https://claude.com/claude-code).
+
+## License
+Copyright (C) 2026 Tenno6. Free software under the [GNU General Public License](LICENSE), version 3 or (at your option) any later version. You may use, change and share it; if you share a changed version, you must share its source under the same license. It comes with no warranty.
+
+No game audio is included. Grand Theft Auto and all game names belong to their owners. Not affiliated with or endorsed by Rockstar Games or Take-Two Interactive.

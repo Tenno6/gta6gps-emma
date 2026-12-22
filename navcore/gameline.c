@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* gameline.c -- census/stage8/gameline.py (d9e02b5e), D2-D6, ported operation for operation. */
 #include <stdio.h>
 #include <stdlib.h>

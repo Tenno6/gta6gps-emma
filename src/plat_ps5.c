@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* plat_ps5.c -- the console: notifications, clock, fixed paths and ports. No kernel_* calls. */
 #include "emma.h"
 #include <stdio.h>

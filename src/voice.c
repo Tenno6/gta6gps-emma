@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* voice.c -- stage7d_probe.py (973b0143) in C: arenas, arming, the hold loop, say, mute rules, re-arm, restore.
  * Differences from the probe: SPEC-9 section 5 (whole-drive hold). Every write goes through dbg_write (range gate). */
 #include "emma.h"

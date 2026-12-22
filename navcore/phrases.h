@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* Phrase library: intended text for every callout + the real game clip that plays for it
  * (navproto/phrases.py). The clip index is the static table in clip_table.c (generated). */
 #ifndef PHRASES_H

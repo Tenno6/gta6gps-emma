@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* linebrain_test.h -- what the parity harness (harness/linetest.c) needs beyond the host API: readings in double (a 7r-1
  * recording's projected togo / off) and nav8's feed() path (a replayed line run). */
 #ifndef LINEBRAIN_TEST_H

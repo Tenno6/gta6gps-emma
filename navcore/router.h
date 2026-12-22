@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* Router: destination snapping, edge-based A* with turn costs, Route polyline (navproto/router.py). */
 #ifndef ROUTER_H
 #define ROUTER_H

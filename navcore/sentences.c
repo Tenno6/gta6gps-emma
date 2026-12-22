@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* sentences.c -- census/stage8/nav8.py Sentences + the ladders of nav/phrases.py. */
 #include <stdio.h>
 #include <stdlib.h>

@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* log.c -- run directory and log files (SPEC-9 7). Nothing here can stop the program: every error is ignored. */
 #include "emma.h"
 #include <dirent.h>

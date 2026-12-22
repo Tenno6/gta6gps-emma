@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* linebrain.c -- SPEC-9 part A: the line-mode brain of census/stage8 (nav8.py Brain / CallQueue / LineQueue, gameline.py
  * LineNavigator, nav/announcer.py with the sentence selector), ported operation for operation. No allocation after lb_new.
  *

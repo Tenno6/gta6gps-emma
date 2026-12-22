@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* linebrain.h -- SPEC-9 section 3: the API the host (census/stage9) and the brain are built against. */
 #ifndef LINEBRAIN_H
 #define LINEBRAIN_H

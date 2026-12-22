@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* plat_linux.c -- the same program on Linux, against a fake console (tests only). */
 #include "emma.h"
 #include <stdio.h>

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Tenno6
 # Build out/gta6gps-emma.elf. Needs ps5-payload-sdk (PS5_PAYLOAD_SDK), rows7d.bin and navgraph.bin (see README).
 set -euo pipefail
 cd "$(dirname "$0")"

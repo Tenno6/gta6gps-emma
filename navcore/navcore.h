@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* navcore public API: the per-tick navigator (navproto/navigator.py) over the core modules.
  *
  *   nav_t *nav = ...;                       // caller-owned storage (sizeof(nav_t))

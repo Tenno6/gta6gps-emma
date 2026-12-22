@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* navcore: shared helpers that reproduce Python float semantics bit-for-bit.
  *
  * The prototype (the navproto Python modules) computes in IEEE doubles; the graph stores float32 values that

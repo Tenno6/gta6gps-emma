@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (C) 2026 Tenno6 */
 /* reads.c -- nav8.py lines 239-490 in C: read limits, waypoint signatures, player + waypoint, the GPS line slots.
  * Read only. A refused read (not mapped, not readable) is a NULL result with a reason; a failed read ends the session. */
 #include "emma.h"

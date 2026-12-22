@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Tenno6
 """embed.py GRAPH PACK_INDEX_SHA > out/embed.h -- the caves and the line table as C arrays (sha256-checked) and the data hashes.
 The output holds bytes derived from game data (rows7d.bin): never commit it."""
 import hashlib
