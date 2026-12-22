@@ -1,5 +1,9 @@
 # Emma: spoken GPS directions for GTA VI (PS5)
 
+[![Trailer: Emma gives directions through city streets, a crash and a jump into a pile of logs](media/trailer.gif)](https://github.com/Tenno6/gta6gps-emma/releases/download/v0.1.0-pre2/emma-trailer-1080p.mp4)
+
+**Trailer (41 seconds, with sound):** [1080p](https://github.com/Tenno6/gta6gps-emma/releases/download/v0.1.0-pre2/emma-trailer-1080p.mp4) or [1440p](https://github.com/Tenno6/gta6gps-emma/releases/download/v0.1.0-pre2/emma-trailer-1440p.mp4). Real drives on a PS5. Emma's lines are her original recordings mixed back in, and the closing line comes from another drive. Music and effects were made for the trailer.
+
 Emma is a payload for jailbroken PS5 consoles. She follows the GPS line the game draws and speaks real directions through the game's own GPS voice, on the TV:
 
 > "In 400 feet, turn right onto Huevo St."
