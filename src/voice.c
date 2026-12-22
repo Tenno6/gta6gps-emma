@@ -801,8 +801,8 @@ static void periodic(double now)
         uint32_t p = r32(blk + 0x200 + 4 * i);
         while (p > V.claimed_n[i] + V.unc_n[i]) {
             V.unc_n[i]++;
-            logf_("game GPS line not claimed: row %d (stream %#x), ver %s, state %s", i, row_sid((uint32_t)i),
-                  V.mode == HOLD ? "HOLD" : "SWPC", STN(H(H_STATE)));
+            logf_("game GPS line not claimed: row %d (stream %#x), ver %s, state %s, refused by the cave as already begun: %u in all", i,
+                  row_sid((uint32_t)i), V.mode == HOLD ? "HOLD" : "SWPC", STN(H(H_STATE)), H(H_REFUSED));
         }
     }
 }

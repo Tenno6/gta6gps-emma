@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 Tenno6 */
-/* gameline.h -- C port of census/stage8/gameline.py (d9e02b5e): the geometry half (D2-D6). LineNavigator is in linebrain.c.
+/* gameline.h -- C port of census/stage8/gameline.py (713ef1bd): the geometry half (D2-D6). LineNavigator is in linebrain.c.
  * Everything is allocated by gl_new(); nothing here allocates afterwards. */
 #ifndef GAMELINE_H
 #define GAMELINE_H
@@ -52,7 +52,7 @@ typedef struct {
 typedef struct { int32_t e; int16_t plen; int32_t path[7]; double cost, t; } gl_cand;
 
 typedef struct {                    /* D3 rows of one line */
-    int valid, nq, nrows;
+    int valid, nq, nrows, bend;     /* bend: made by the second pass */
     gl_pt *q;
     int *start;                     /* nrows + 1 */
     gl_cand *c;

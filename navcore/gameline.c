@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 Tenno6 */
-/* gameline.c -- census/stage8/gameline.py (d9e02b5e), D2-D6, ported operation for operation. */
+/* gameline.c -- census/stage8/gameline.py (713ef1bd), D2-D6, ported operation for operation. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +9,11 @@
 #define STEP_M 10.0
 #define RADIUS 70.0
 #define MAX_HOPS 6
+#define BEND_M 180.0        /* second pass: a road already being followed may bend this far off its chord */
+#define BEND_N 8
+#define BEND_COST 0.35
+#define BEND_NODE 20.0      /* ... and the line must pass every node of the path this close (m, height) */
+#define BEND_Z 6.0
 #define UTURN_COST 30.0
 #define GRID_M 2.0
 #define KMIN 0.6
@@ -148,6 +153,35 @@ static int cand_less(const gl_cand *a, const gl_cand *b)    /* (c, e, t) */
 {
     if (a->cost != b->cost) return a->cost < b->cost;
     return a->e < b->e;
+}
+
+/* second pass: up to BEND_N edges of the row before stay candidates up to BEND_M away (one straight edge for a long curve) */
+static int follow(const nav_graph_t *g, const gl_pt *p, const gl_cand *prev, int nprev, gl_cand *best, int n)
+{
+    gl_cand far[BEND_N], k;
+    int nf = 0, i, j;
+    for (j = 0; j < nprev; j++) {
+        double t, d = nav_project(g, (uint32_t)prev[j].e, p->x, p->y, &t);
+        if (!(d > RADIUS && d <= BEND_M && t > 0 && t < 1))    /* beside the road, not beyond its ends */
+            continue;
+        memset(&k, 0, sizeof k);
+        k.e = prev[j].e;
+        k.cost = BEND_COST * d + 4 * py_max(0, fabs(nav_edge_z(g, (uint32_t)k.e, t) - p->z) - 4);
+        k.t = t;
+        if (nf == BEND_N && !cand_less(&k, &far[nf - 1]))
+            continue;
+        i = nf < BEND_N ? nf++ : nf - 1;
+        while (i > 0 && cand_less(&k, &far[i - 1])) {
+            far[i] = far[i - 1];
+            i--;
+        }
+        far[i] = k;
+    }
+    if (n > GL_BEAM - nf)
+        n = GL_BEAM - nf;
+    for (i = 0; i < nf; i++)
+        best[n++] = far[i];
+    return n;
 }
 
 static int candidates(gl_ctx *x, const gl_pt *p, double h, double z, gl_cand *best)
@@ -295,8 +329,27 @@ static int reusable(const gl_pt *q, int n, const double *u, const double *us, in
     return keep >= 3 ? keep : 0;
 }
 
-/* Returns 1 (x->path / x->spans filled) or 0 = NO MATCH. */
-static int match_line(gl_ctx *x, const gl_pt *q, int n, const gl_table *old, gl_table *tab, double *share)
+/* second pass: the line passes the node between path edges a and b (row i -> i - 1) and does not turn round there */
+static int passes(const nav_graph_t *g, int32_t a, int32_t b, int i, const gl_pt *smp, int ns)
+{
+    const uint32_t m = ETO(g, a);
+    double bd = 0, bz = 0;
+    int k, k0 = i - 4 > 1 ? i - 4 : 1, k1 = i + 4 < ns - 1 ? i + 4 : ns - 1;
+    if (nav_reverse_edge(g, (uint32_t)a) == b)
+        return 0;
+    for (k = k0; k <= k1; k++) {
+        const gl_pt *p = &smp[k], *q = &smp[k - 1];
+        double t, d = nav_point_seg(g->nodes[m].x, g->nodes[m].y, p->x, p->y, q->x, q->y, &t);
+        if (k == k0 || d < bd) {
+            bd = d;
+            bz = p->z + t * (q->z - p->z);
+        }
+    }
+    return bd <= BEND_NODE && fabs(bz - g->nodes[m].z) <= BEND_Z;
+}
+
+/* One pass. Returns 1 (x->path / x->spans filled) or 0 = NO MATCH. */
+static int match_pass(gl_ctx *x, const gl_pt *q, int n, const gl_table *old, gl_table *tab, double *share, int bend)
 {
     const nav_graph_t *g = x->g;
     double *u = x->u, *us = x->us;
@@ -309,9 +362,10 @@ static int match_line(gl_ctx *x, const gl_pt *q, int n, const gl_table *old, gl_
     *share = 0;
     if (ns < 0)
         return 0;
-    keep = old && old->valid ? reusable(q, n, u, us, ns, old) : 0;
+    keep = old && old->valid && old->bend == bend ? reusable(q, n, u, us, ns, old) : 0;
     memcpy(tab->q, q, (size_t)n * sizeof *q);
     tab->nq = n;
+    tab->bend = bend;
     tab->start[0] = 0;
     if (keep) {
         memcpy(tab->c, old->c, (size_t)old->start[keep] * sizeof *tab->c);
@@ -325,6 +379,8 @@ static int match_line(gl_ctx *x, const gl_pt *q, int n, const gl_table *old, gl_
         gl_cand *cur = tab->c + tab->start[i];
         int ncur = 0, k;
         nc = candidates(x, &smp[i], bearing2(a->x, a->y, b->x, b->y), smp[i].z, cand);
+        if (bend && prev)
+            nc = follow(g, &smp[i], prev, nprev, cand, nc);
         for (k = 0; k < nc; k++) {
             gl_cand r = cand[k];
             double cost;
@@ -364,6 +420,9 @@ static int match_line(gl_ctx *x, const gl_pt *q, int n, const gl_table *old, gl_
         int k;
         if (!r || npath + r->plen >= GL_NPATH)
             return 0;
+        for (k = 1; bend && k < r->plen; k++)
+            if (!passes(g, r->path[k - 1], r->path[k], i, smp, ns))
+                return 0;
         for (k = 1; k < r->plen; k++) {
             x->path[npath++] = r->path[k];
             x->spans[nspan][0] = length - us[i];
@@ -374,6 +433,13 @@ static int match_line(gl_ctx *x, const gl_pt *q, int n, const gl_table *old, gl_
     x->npath = npath;
     tab->valid = 1;
     return 1;
+}
+
+/* Only when nothing matches: a second pass for roads that bend more than RADIUS off their straight map edge. */
+static int match_line(gl_ctx *x, const gl_pt *q, int n, const gl_table *old, gl_table *tab, double *share)
+{
+    double second;
+    return match_pass(x, q, n, old, tab, share, 0) || match_pass(x, q, n, old, tab, &second, 1);
 }
 
 /* ------------------------------------------------------------------ D2 */

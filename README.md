@@ -29,17 +29,20 @@ Street names, highway exits, U-turns, "your destination is on the right", all in
 
 With no waypoint set, the game keeps its own GPS voice.
 
-## Known limits
-**These are being worked on.** Emma is an early version, and coming versions will lift them.
+## Known issues
+**This is a test version with known bugs. They are being worked on**, and coming versions will fix them.
 
-- **Mission routes:** not yet, but they will come. For now Emma only follows a waypoint you set yourself, and only on an empty spot of the map: with the marker on a map icon (a shop, for example) the game's own voice speaks.
-- **Long curved ramps, sweeping highway curves and some tunnels:** Emma can lose the whole route if it contains one, and the game's own voice speaks instead. A fix is being tested. Until then, moving the waypoint often helps.
-- **Silence after a crash or slow motion:** the game can take its voice back in the middle of a drive. Emma can only start again when the game itself starts a direction.
+- **Emma can quit in the middle of a drive.** If the game does something to her voice line that she does not recognize, she puts the game's own GPS voice back and stops ("Emma stopped: ..."). Load the ELF again to bring her back; the game does not need a restart. A version that restarts by itself is being tested.
+- **Wrong "turn left" or "turn right" calls on divided roads.** A U-turn from one side to the other can be called as a turn, sometimes twice, and a bend in the road can be called as a turn. Trust the line on the map if the two disagree.
+- **Silence after a crash or slow motion.** The game can take its voice back in the middle of a drive. Emma can only start again when the game itself starts a direction.
+- **Waypoints on map icons (a shop, for example)** are new in this version and not yet tried on a real console.
+- **Long curved ramps, sweeping curves and tunnels** work much better than before, but Emma can still lose the route on a few roads. The game's own voice speaks instead.
+- **Mission routes** are not supported yet, but they will come.
 - **Loud radio:** Emma is hard to hear over it. Lowering the radio while she speaks is planned.
 - **On foot:** no directions yet. Planned for later.
 - On very short blocks a turn can go by without a call.
 
-Not tested yet: other firmwares, rest mode, reopening the game while she runs.
+Turn Emma off before you put the console in rest mode: that has not been tested. Other firmwares have not been tested either.
 
 ## Problems
 Logs are in `/data/gta6gps/emma/logs/`, one folder per start. They hold in-game positions and calls only. Please attach the newest folder and name your firmware when you open an issue.

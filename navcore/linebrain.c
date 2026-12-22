@@ -74,6 +74,7 @@
 #define WP_TINY 1e-3
 #define SAME_M 1.0
 #define MOVE_M 5.0
+#define SLOT_DRIFT_M 20.0      /* SPEC-9 11: a destination taken from the GPS slot may move this far per reading without an event */
 #define LINE_ARRIVAL_M (100 * 0.3048)
 
 #define BIT(call) (1u << (call))
@@ -155,6 +156,7 @@ struct lb {
     item_t wait;
     /* Brain */
     int has_prev_ok, prev_bad, in_vehicle, gen, finished;
+    int dest_slot;              /* the destination comes from the GPS slot (SPEC-9 11) */
     double prev_x, prev_y, t, pos_x, pos_y;
     int has_pos;
     int skip_n, skip_mid[4];
@@ -1236,7 +1238,7 @@ static void no_line(lb_t *b, double now, const char *reason)       /* D7: once p
 static void build(lb_t *b, double now, const lbt_gps *gps)
 {
     gl_route *old = b->have_route ? &b->rt[b->cur_rt] : NULL, *nw = &b->rt[1 - b->cur_rt];
-    int had_ann = b->have_ann, old_ann_i = b->cur_ann, n = b->nline_pts, i;
+    int had_ann = b->have_ann, old_ann_i = b->cur_ann, n = b->nline_pts, i, ok;
     const gl_pt *pts = b->line_pts;
     double share = 0, dest[2], s_new, s_old = 0;
     ann_t *a;
@@ -1247,7 +1249,10 @@ static void build(lb_t *b, double now, const lbt_gps *gps)
     b->built = b->line_id;
     dest[0] = gps->dest[0];
     dest[1] = gps->dest[1];
-    if (!gl_build(b->gl, pts, n, b->table_valid, dest, nw, &share)) {
+    ok = gl_build(b->gl, pts, n, b->table_valid, dest, nw, &share);
+    if (!ok && pts != b->line_pts)                          /* the old piece in front may be what does not match */
+        ok = gl_build(b->gl, b->line_pts, b->nline_pts, b->table_valid, dest, nw, &share);
+    if (!ok) {
         b->nomatch = 1;
         note(b, now, "NO MATCH (line %d, %.0f%% matched)", b->line_id, 100 * share);
         end_hold(b, now, "no match");
@@ -1489,11 +1494,38 @@ static void dest_event(lb_t *b, int cleared, int moved, double x, double y, doub
     }
 }
 
-static void waypoint(lb_t *b, const lb_row *row)
+/* the slot's destination moved a little: no event, the route and its calls stay */
+static void shift_dest(lb_t *b, double x, double y)
+{
+    b->dest_x = x;
+    b->dest_y = y;
+    b->place = nav_place_at(x, y);
+    if (b->ntail) {
+        b->tail_wx = x;
+        b->tail_wy = y;
+    }
+}
+
+/* slot: the destination of the live route in GPS slot 0 (1 = sx, sy; 0 = no live route; -1 = not known this tick), used
+ * where the game's waypoint gives none (map icon, mission route) */
+static void waypoint(lb_t *b, const lb_row *row, int slot, double sx, double sy)
 {
     double x = row->wp_x, y = row->wp_y;
-    if (plausible(row->has_wp, x, y)) {
-        if (b->has_prev_ok && py_hypot(x - b->prev_x, y - b->prev_y) <= SAME_M) {
+    int ok = plausible(row->has_wp, x, y), from_slot = 0;
+    if (!ok) {
+        if (slot > 0) {
+            x = sx;
+            y = sy;
+            ok = from_slot = 1;
+        } else if (slot < 0 && b->dest_slot && b->have_dest)
+            return;                                         /* a missed reading says nothing about the destination */
+    }
+    if (ok) {
+        b->dest_slot = from_slot;
+        if (from_slot && b->have_dest && py_hypot(x - b->dest_x, y - b->dest_y) <= SLOT_DRIFT_M) {
+            if (!b->done && (x != b->dest_x || y != b->dest_y))     /* after the arrival the place stays where it was */
+                shift_dest(b, x, y);
+        } else if (b->has_prev_ok && py_hypot(x - b->prev_x, y - b->prev_y) <= (from_slot ? SLOT_DRIFT_M : SAME_M)) {
             if (!b->have_dest)
                 dest_event(b, 0, 0, x, y, row->t);
             else if (py_hypot(x - b->dest_x, y - b->dest_y) > MOVE_M)
@@ -1568,9 +1600,15 @@ typedef struct { const lbt_gps *gps; const double *pts; int npts; const char *wh
 static int tick(lb_t *b, const lb_row *row, int mode, lb_say *out, const feed_t *feed, const lbt_reading *rd)
 {
     double t = row->t, hd;
-    int i;
+    int i, slot = -1;
+    double sx = 0, sy = 0;
     if (!row->ped_ok)
         return 0;
+    if (feed ? feed->gps != NULL : rd && !rd->why) {
+        sx = feed ? feed->gps->dest[0] : rd->dest[0];
+        sy = feed ? feed->gps->dest[1] : rd->dest[1];
+        slot = ((feed ? feed->gps->flag : rd->flag) & 1) && plausible(1, sx, sy);
+    }
     b->mode = mode;
     b->said_now = 0;
     b->say_out = out;
@@ -1579,7 +1617,7 @@ static int tick(lb_t *b, const lb_row *row, int mode, lb_say *out, const feed_t 
     b->pos_y = row->y;
     b->has_pos = 1;
     b->in_vehicle = row->in_vehicle != 0;
-    waypoint(b, row);
+    waypoint(b, row, slot, sx, sy);
     if (!feed) {
         offer(b, t, rd && !rd->why ? rd : NULL);
         if (!b->pending && rd && rd->why && rd->why[0])
