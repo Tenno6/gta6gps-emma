@@ -1,0 +1,5 @@
+out/
+*.pack
+navgraph.bin
+rows7d.bin
+*.zip
