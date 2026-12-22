@@ -14,7 +14,7 @@ Street names, highway exits, U-turns, "your destination is on the right", all in
 - A jailbroken PS5 that can load ELF payloads. Tested on firmware 13.60 only.
 - GTA VI `PPSA38500` version `01.002.001`. Any other version is refused.
 - [ps5debug-NG](https://github.com/Pharaoh2k/ps5debug-NG) running on port 744.
-- Two data files in `/data/gta6gps/emma/`: `emma.pack` (Emma's voice lines, 857 MB) and `navgraph.bin` (road map, 3.5 MB). **Emma does not start without them, and they are not part of the pre-release yet.**
+- Two data files in `/data/gta6gps/emma/`: `emma.pack` (Emma's voice lines, 857 MB) and `navgraph.bin` (road map, 3.5 MB). `emma.pack` is attached to the pre-release. **`navgraph.bin` is not, so this version cannot be used from here yet:** the next one builds the map on the console from your own copy of the game.
 - The game's GPS voice turned on.
 
 ## How to use it
