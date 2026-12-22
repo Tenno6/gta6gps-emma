@@ -19,13 +19,14 @@ Street names, highway exits, U-turns, "your destination is on the right", all in
 - GTA VI `PPSA38500` version `01.002.001`. Any other version is refused.
 - [ps5debug-NG](https://github.com/Pharaoh2k/ps5debug-NG) running on port 744.
 - Emma's voice lines: put `emma.pack` (857 MB, attached to the release) into `/data/gta6gps/emma/`.
-- The game's GPS voice turned on.
+- **The game's own GPS voice turned on in the game's settings.** Emma speaks through it: with it off, she stays silent.
 
 ## How to use it
 1. Close GTA VI. Load ps5debug-NG, then the Emma ELF from the release.
 2. Start the game. The first time, Emma builds her road map from your own copy of the game ("Emma: map data built"). "Emma is on" appears when she has her map.
-3. Load into the world, wait about 20 seconds, then set a waypoint and drive. Emma takes over when the game starts its first spoken direction ("Emma is ready").
-4. Load the ELF again to turn her off. She puts everything in the game back the way it was.
+3. Load into the world and make sure the game's GPS voice is turned on in its settings.
+4. Wait about 20 seconds, then set a waypoint and drive. Emma takes over when the game starts its first spoken direction ("Emma is ready").
+5. Load the ELF again to turn her off. She puts everything in the game back the way it was.
 
 With no waypoint set, the game keeps its own GPS voice.
 
