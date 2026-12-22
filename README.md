@@ -26,10 +26,16 @@ Street names, highway exits, U-turns, "your destination is on the right", all in
 With no waypoint set, the game keeps its own GPS voice.
 
 ## Known limits
-- Only waypoints you set yourself. No mission routes, nothing on foot.
-- Emma can only start when the game itself starts a direction. If the game takes its voice back in the middle of a drive, she is silent until the next one.
+**These are being worked on.** Emma is an early version, and coming versions will lift them.
+
+- **Mission routes:** not yet, but they will come. For now Emma only follows a waypoint you set yourself, and only on an empty spot of the map: with the marker on a map icon (a shop, for example) the game's own voice speaks.
+- **Long curved ramps, sweeping highway curves and some tunnels:** Emma can lose the whole route if it contains one, and the game's own voice speaks instead. A fix is being tested. Until then, moving the waypoint often helps.
+- **Silence after a crash or slow motion:** the game can take its voice back in the middle of a drive. Emma can only start again when the game itself starts a direction.
+- **Loud radio:** Emma is hard to hear over it. Lowering the radio while she speaks is planned.
+- **On foot:** no directions yet. Planned for later.
 - On very short blocks a turn can go by without a call.
-- Not tested yet: other firmwares, rest mode, reopening the game while she runs.
+
+Not tested yet: other firmwares, rest mode, reopening the game while she runs.
 
 ## Problems
 Logs are in `/data/gta6gps/emma/logs/`, one folder per start. They hold in-game positions and calls only. Please attach the newest folder and name your firmware when you open an issue.
