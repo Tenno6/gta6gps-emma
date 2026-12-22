@@ -14,13 +14,13 @@ Street names, highway exits, U-turns, "your destination is on the right", all in
 - A jailbroken PS5 that can load ELF payloads. Tested on firmware 13.60 only.
 - GTA VI `PPSA38500` version `01.002.001`. Any other version is refused.
 - [ps5debug-NG](https://github.com/Pharaoh2k/ps5debug-NG) running on port 744.
-- Two data files in `/data/gta6gps/emma/`: `emma.pack` (Emma's voice lines, 857 MB) and `navgraph.bin` (road map, 3.5 MB). `emma.pack` is attached to the pre-release. **`navgraph.bin` is not, so this version cannot be used from here yet:** the next one builds the map on the console from your own copy of the game.
+- Emma's voice lines: put `emma.pack` (857 MB, attached to the release) into `/data/gta6gps/emma/`.
 - The game's GPS voice turned on.
 
 ## How to use it
-1. Close GTA VI. Load ps5debug-NG, then `gta6gps-emma.elf`. "Emma is on" appears.
-2. Start the game, load into the world and wait about 20 seconds.
-3. Set a waypoint and drive. Emma takes over when the game starts its first spoken direction ("Emma is ready").
+1. Close GTA VI. Load ps5debug-NG, then the Emma ELF from the release.
+2. Start the game. The first time, Emma builds her road map from your own copy of the game ("Emma: map data built"). "Emma is on" appears when she has her map.
+3. Load into the world, wait about 20 seconds, then set a waypoint and drive. Emma takes over when the game starts its first spoken direction ("Emma is ready").
 4. Load the ELF again to turn her off. She puts everything in the game back the way it was.
 
 With no waypoint set, the game keeps its own GPS voice.
@@ -29,7 +29,7 @@ With no waypoint set, the game keeps its own GPS voice.
 - Only waypoints you set yourself. No mission routes, nothing on foot.
 - Emma can only start when the game itself starts a direction. If the game takes its voice back in the middle of a drive, she is silent until the next one.
 - On very short blocks a turn can go by without a call.
-- Not tested yet: other firmwares, rest mode, closing and reopening the game while she runs.
+- Not tested yet: other firmwares, rest mode, reopening the game while she runs.
 
 ## Problems
 Logs are in `/data/gta6gps/emma/logs/`, one folder per start. They hold in-game positions and calls only. Please attach the newest folder and name your firmware when you open an issue.
@@ -37,13 +37,13 @@ Logs are in `/data/gta6gps/emma/logs/`, one folder per start. They hold in-game 
 ## How it works
 | Folder | What |
 |---|---|
-| `src/` | The payload: ps5debug client, reads the player, waypoint and GPS line, holds one GPS voice line and plays clips through it, restores the game |
+| `src/` | The payload: ps5debug client, reads the player, waypoint and GPS line, holds one GPS voice line and plays clips through it, restores the game. `mapgen.c` builds the road map from the game's files (read-only) |
 | `navcore/` | The directions: matches the game's line to the road map, finds the turns, decides what to say and when |
 | `cave/` | The small piece of code that runs inside the game (assembly and binary) |
 
 Every write to the game goes through one function that only allows our own memory, one voice function pointer and one small control block. Anything unexpected makes Emma stop and restore the game.
 
-`make linux` builds the same program for a PC. `./build.sh` builds the payload with [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk). Both need `navgraph.bin` and `rows7d.bin`, a small table that identifies the game's GPS lines. It comes from game data, so it is not in this repository. Comments in the code that mention a SPEC or a probe refer to unpublished design notes.
+`make linux` builds the same program for a PC. `./build.sh` builds the payload with [ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk). Both need `rows7d.bin`, a small table that identifies the game's GPS lines. It comes from game data, so it is not in this repository. Comments in the code that mention a SPEC or a probe refer to unpublished design notes.
 
 ## Credits
 Emma builds on other people's work. Thank you.
@@ -57,13 +57,13 @@ Emma builds on other people's work. Thank you.
 - [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) by thewh1teagle (MIT): runs the voice model.
 
 **Research**
-- [SixNG](https://github.com/holdmysocks/SixNG) by holdmysocks (GPL-3.0): read the road network and street names.
+- [SixNG](https://github.com/holdmysocks/SixNG) by holdmysocks (GPL-3.0-only): showed how the game stores its road network and street names. `src/mapgen.c` is based on its code.
 - [LeonidasMap](https://github.com/Cowboy9793/LeonidasMap) by Cowboy9793: its settings file showed where the game keeps the waypoint. None of its code is used.
 - [fbritoferreira/gta6](https://github.com/fbritoferreira/gta6): its community road map was used in early route tests. None of its data is included.
 
 Written with the help of [Claude Code](https://claude.com/claude-code).
 
 ## License
-Copyright (C) 2026 Tenno6. Free software under the [GNU General Public License](LICENSE), version 3 or (at your option) any later version. You may use, change and share it; if you share a changed version, you must share its source under the same license. It comes with no warranty.
+Copyright (C) 2026 Tenno6. Free software under the [GNU General Public License](LICENSE), version 3. Most files may also be used under any later version; `src/mapgen.c` is version 3 only because it is based on SixNG, so the finished payload is too. You may use, change and share it; if you share a changed version, you must share its source under the same license. It comes with no warranty.
 
 No game audio is included. Grand Theft Auto and all game names belong to their owners. Not affiliated with or endorsed by Rockstar Games or Take-Two Interactive.

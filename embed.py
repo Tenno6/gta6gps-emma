@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Tenno6
-"""embed.py GRAPH PACK_INDEX_SHA > out/embed.h -- the caves and the line table as C arrays (sha256-checked) and the data hashes.
+"""embed.py GRAPH_SHA PACK_INDEX_SHA > out/embed.h -- the caves and the line table as C arrays (sha256-checked) and the data hashes.
 The output holds bytes derived from game data (rows7d.bin): never commit it."""
 import hashlib
 import os
@@ -22,7 +22,7 @@ for name, rel, sha, size in PINS:
     out.append("static const unsigned char %s[%d] = {" % (name, len(raw)))
     out += [" " + "".join("%d," % b for b in raw[i:i + 24]) for i in range(0, len(raw), 24)] + ["};"]
 out.append("#endif")
-out.append('#define GRAPH_SHA "%s"' % hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())
+out.append('#define GRAPH_SHA "%s"' % sys.argv[1])
 out.append('#define PACK_INDEX_SHA "%s"' % sys.argv[2])
 rev = os.environ.get("BUILD_ID") or subprocess.run(["git", "-C", HERE, "describe", "--always", "--dirty", "--tags"], capture_output=True, text=True).stdout.strip() or "unknown"
 out.append('#define BUILD_ID "%s"' % rev)

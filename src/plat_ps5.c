@@ -12,6 +12,7 @@ const char *plat_host(void) { return "127.0.0.1"; }
 int plat_port(void) { return 744; }
 int plat_ctrl_port(void) { return 7447; }
 const char *plat_dir(void) { return "/data/gta6gps/emma"; }
+const char *plat_gamedir(void) { return "/mnt/sandbox/pfsmnt/" TITLE_ID "-app0"; }   /* there while the game runs */
 int plat_stdout(void) { return 0; }                                    /* the loader's socket may never be read: it could block */
 void plat_notify(const char *msg)
 {

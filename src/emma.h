@@ -42,6 +42,7 @@ const char *plat_host(void);
 int         plat_port(void);
 int         plat_ctrl_port(void);
 const char *plat_dir(void);
+const char *plat_gamedir(void);             /* the installed game's files, read-only */
 void        plat_notify(const char *msg);
 double      plat_now(void);                 /* monotonic seconds */
 double      plat_wall(void);

@@ -17,6 +17,7 @@ const char *plat_host(void) { return env("EMMA_HOST", "127.0.0.1"); }
 int plat_port(void) { return atoi(env("EMMA_PORT", "744")); }
 int plat_ctrl_port(void) { return atoi(env("EMMA_CTRL_PORT", "7447")); }
 const char *plat_dir(void) { return env("EMMA_DIR", "emma-data"); }
+const char *plat_gamedir(void) { return env("EMMA_GAMEDIR", "game"); }
 void plat_notify(const char *msg) { (void)msg; }
 int plat_stdout(void) { return 1; }
 double plat_now(void)

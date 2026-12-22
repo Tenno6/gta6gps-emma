@@ -3,6 +3,7 @@
 /* main.c -- Emma on the console (SPEC-9 4): one instance, wait for the game, arm, main loop, restore. */
 #include "emma.h"
 #include "embed.h"
+#include "mapgen.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -25,6 +26,7 @@
 #define STOP_CLIP_S   5.5               /* a stop lets the clip end, at most this long */
 #define NOLINE_VEH_S  10.0
 #define NOLINE_S      30.0
+#define MAP_TRIES     3                 /* the game's road file cannot be read: a game that is just closing */
 
 sess_t S;
 static jmp_buf J;
@@ -493,15 +495,73 @@ static int session(int *okp)
 }
 
 /* ================================================================ */
-static int data_ok(void **graph, size_t *glen)
+static int brain_start(void *graph, size_t glen)                /* 1 ok; the brain keeps the graph */
+{
+    LB = lb_new(graph, glen, brain_log, NULL);
+    if (LB) popup("Emma is on");
+    else popup("Emma stopped: the map file cannot be used");
+    return LB != NULL;
+}
+
+static void *map_load(size_t *glen)                             /* navgraph.bin, NULL = missing or not the right one */
 {
     char p[480], hex[65];
+    void *g;
     snprintf(p, sizeof p, "%s/navgraph.bin", plat_dir());
-    if (!(*graph = read_file(p, glen))) { logf_("cannot read %s", p); return 0; }
-    sha256(*graph, *glen, hex);
-    if (strcmp(hex, GRAPH_SHA)) { logf_("navgraph.bin sha256 %s, expected %s", hex, GRAPH_SHA); return 0; }
-    snprintf(p, sizeof p, "%s/emma.pack", plat_dir());
-    return pack_open(p, PACK_INDEX_SHA) == 0;
+    if (!(g = read_file(p, glen))) { logf_("no map yet: cannot read %s", p); return NULL; }
+    sha256(g, *glen, hex);
+    if (!strcmp(hex, GRAPH_SHA)) return g;
+    logf_("navgraph.bin sha256 %s, expected %s: it will be built again", hex, GRAPH_SHA);
+    free(g);
+    return NULL;
+}
+
+/* SPEC-9 10: the game runs, nothing in it has been touched yet. Builds and saves the map from the game's files, starts the brain.
+ * NEXT_WAIT with LB still NULL = try again */
+static int map_build(void)
+{
+    static int tries;
+    char tmp[480], p[480], hex[65], why[600];
+    void *g, *back;
+    size_t n, bn = 0;
+    mapgen_t info;
+    double t0 = plat_now();
+    int same, r = mapgen_build(plat_gamedir(), poll_stop, &g, &n, &info);
+    if (r == MG_STOP) return NEXT_STOP;
+    if (r == MG_IO && ++tries < MAP_TRIES) {
+        logf_("map: %s, trying again", info.why);
+        return wait_s(5) ? NEXT_STOP : NEXT_WAIT;
+    }
+    if (r) logf_("map: %s", info.why);
+    else {
+        sha256(g, n, hex);
+        logf_("map: %u nodes, %u links, %u names from %zu bytes in %.2f s, %zu bytes of memory, sha256 %s", info.nodes, info.links, info.names,
+              info.bytes_read, plat_now() - t0, info.peak, hex);
+        if (strcmp(hex, GRAPH_SHA)) { free(g); r = MG_FORMAT; }
+    }
+    if (r) {
+        popup(r == MG_IO ? "Emma stopped: the game's map files could not be read" : "Emma stopped: the map could not be built from this game version");
+        return NEXT_EXIT;
+    }
+    snprintf(p, sizeof p, "%s/navgraph.bin", plat_dir());
+    snprintf(tmp, sizeof tmp, "%s/navgraph.bin.tmp", plat_dir());
+    r = mapgen_write(tmp, g, n, why, sizeof why);
+    if (!r) {
+        back = read_file(tmp, &bn);
+        same = back && bn == n && !memcmp(back, g, n);
+        free(back);
+        if (!same) { r = -1; snprintf(why, sizeof why, "%s: read-back mismatch", tmp); }
+        else if (rename(tmp, p)) { r = -1; snprintf(why, sizeof why, "rename to %s: %s", p, strerror(errno)); }
+    }
+    if (r) {
+        unlink(tmp);
+        free(g);
+        logf_("map: %s", why);
+        popup("Emma stopped: the map file could not be saved");
+        return NEXT_EXIT;
+    }
+    popup("Emma: map data built");
+    return brain_start(g, n) ? NEXT_WAIT : NEXT_EXIT;
 }
 
 int main(void)
@@ -533,12 +593,20 @@ int main(void)
     if (k < 0) { popup("Emma stopped: control port not available"); return 2; }
     stop_file(p, sizeof p);
     unlink(p);
-    if (!data_ok(&graph, &glen)) { popup("Emma stopped: sound pack or map file missing or wrong"); log_close(); return 2; }
-    LB = lb_new(graph, glen, brain_log, NULL);
-    if (!LB) { popup("Emma stopped: the map file cannot be used"); log_close(); return 2; }
-    popup("Emma is on");
+    snprintf(p, sizeof p, "%s/emma.pack", plat_dir());
+    if (pack_open(p, PACK_INDEX_SHA)) { popup("Emma stopped: sound pack missing or wrong"); log_close(); return 2; }
+    if ((graph = map_load(&glen))) {
+        if (!brain_start(graph, glen)) { log_close(); return 2; }
+    } else {
+        popup("Emma: open GTA VI so she can build the map");
+        told_waiting = 1;                                       /* that says it all */
+    }
     for (;;) {
         next = wait_game();
+        if (next == NEXT_WAIT && !LB) {
+            next = map_build();
+            if (next == NEXT_WAIT && !LB) continue;
+        }
         if (next == NEXT_WAIT) {
             next = session(&ok);
             call_flush();
@@ -547,6 +615,7 @@ int main(void)
         told_ready = 0;
         lb_reset(LB);
         logf_("back to waiting for the game");
+        if (wait_s(2)) { next = NEXT_STOP; break; }             /* a closing game can still be named as the one in front */
     }
     if (next == NEXT_STOP && ok && ctl_client < 0) popup("Emma is off");   /* else the second start shows it */
     logf_("exit (%s)", next == NEXT_STOP ? "stopped" : "error");
