@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Tenno6
+# Stage 10 cave = the 7e cave (stage7e.bin 7dca0309) + ONE block on the normal path (stage10/SPEC-10-duck.md 3.2): while the host's plan runs,
+#   the fresh samples of every radio player (station id < 128) are multiplied by the plan's gain. duck_seq == 0 = the 7e cave.
+#   Built from a verbatim copy (label renamed). 2026-12-23: the resume rule asks for 0x2000 samples left instead of 0x4000 (one
+#   constant, SPEC-9 section 13); with that constant put back the binary is 6728f844. Below: the 7e header.
+# Stage 7e cave = the cleared 7d cave (stage7d.bin d929ed21) + ONE change in claim step N4 (stage9/PROPOSAL-cave-resume.md):
+#   the held line may be claimed again in its middle, for the player and buffer the host names in resume_wp / resume_buf.
+#   With both words zero every path is the 7d path. Built from a verbatim copy (label renamed). Below: the 7d header.
 # Stage 7d cave = the cleared 7b cave (stage7b.bin de231755) + the 125-row GPS table (SPEC-7d.md D1-D7): table match,
 #   duplicate-pair prefix scan, no normal-path store, table identity, mute end checks + codes. Built from a verbatim copy.
 # Stage 7b cave = the cleared 6c cave (stage6c.S, sha fd7d4a58) + cave-owned heartbeat + clip-in-say_seq (SPEC-7b-cave.md). Built from a verbatim copy.
 # Stage 6c cave = the cleared 6a cave (stage6.S, sha 4506db76) + HOLD mode (SPEC-6c-cave.md). Built from a verbatim copy.
 # Stage 6a -- ABI wrapper + steps 1-10 of SPEC-6a-cave.md (complete cave).
-# Entry: stage7d_gen ; called with rdi = wp (vtable slot 0). Calls GENF once, keeps its FULL
+# Entry: stage10_gen ; called with rdi = wp (vtable slot 0). Calls GENF once, keeps its FULL
 # 64-bit return in rbp, and returns it unchanged in rax on every path.
 #
 # Register plan:
@@ -18,9 +25,9 @@
 #   every path reaches .S6ret; no red zone use across the call; no relocations / .data / RIP-rel.
 
     .text
-    .globl stage7d_gen
-    .type  stage7d_gen, @function
-stage7d_gen:
+    .globl stage10_gen
+    .type  stage10_gen, @function
+stage10_gen:
     pushq   %rbx                      # callee-saved; will hold STATE ptr S
     pushq   %rbp                      # callee-saved; holds GENF's full return
     pushq   %r12                      # callee-saved; will hold clip index c
@@ -324,7 +331,153 @@ stage7d_gen:
 
     # ---------- N2: Mute (HOLD only; the held wp while hold_state == MUTING) ----------
     cmpl    $0x444C4F48, 0x10(%r9)    # ver == "HOLD"?
-    jne     .S6step2
+    jne     .S6step2                  # @M:dk-hold
+    # ---------- 10: the radio drop (HOLD only; GenerateFrame has returned, nothing of the 7e path has run yet but calls++) ----------
+    # duck_seq u32 S+0x4740: 0 = off, bit 0 = the valid plan copy. Plan (32 bytes, S+0x4700 / S+0x4720, host-written, read only here):
+    #   u32 t0, u32 down, u32 t1, u32 up, f32 from, f32 floor, u32 0, u32 0       L = t1 - t0, e = mixer tick - t0
+    #   -375 <= e < 0: from;  0 <= e < down: from -> floor;  down <= e < L: floor;  L <= e < L + up: floor -> 1.0;
+    #   anything else, or a value outside its limits: the samples are not touched. The gain runs on inside the block, sample by sample.
+    # No memory between calls. Every field is read once, checked, then used. Writes: the player's own fresh mixer blocks and one counter,
+    # u32 S+0x4800 + 4 * id (id < 128: calls lowered; 128..255: calls seen, not lowered).
+    # Live across the block: rbx rbp r13 (r9 too). Scratch: rax rcx rdx rsi rdi r8 r10 r11 r12 r14 xmm0-xmm5 (r12 / r14 are set again in
+    # steps 2 / 3 before they are read). No stack, no call, no constant in memory, no alignment assumed.
+    movl    0x4740(%rbx), %eax        # duck_seq  # @M:dk-seq
+    testl   %eax, %eax
+    jz      .S10out                   # off  # @M:dk-off
+    testb   %bpl, %bpl
+    jz      .S10out                   # GenerateFrame gave no block  # @M:dk-ret
+    movzwl  0x34(%r13), %r8d          # r8 := station id (0xFFFF = not radio)  # @M:dk-id
+    cmpl    $256, %r8d
+    jae     .S10out                   # speech, effects, Emma  # @M:dk-id256
+    andl    $1, %eax                  # @M:dk-copy
+    shll    $5, %eax
+    leaq    0x4700(%rbx,%rax), %rsi   # rsi := the valid plan
+    movl    0x04(%rsi), %ecx          # ecx := down
+    leal    -1(%rcx), %eax
+    cmpl    $374, %eax
+    ja      .S10out                   # down not 1..375 (unsigned)  # @M:dk-down
+    movl    0x0C(%rsi), %edx          # edx := up
+    leal    -1(%rdx), %eax
+    cmpl    $374, %eax
+    ja      .S10out                   # up not 1..375  # @M:dk-up
+    movl    0x00(%rsi), %r10d         # r10 := t0
+    movl    0x08(%rsi), %r11d
+    subl    %r10d, %r11d              # r11 := L = t1 - t0 (u32 wrap)
+    cmpl    %ecx, %r11d
+    jb      .S10out                   # L < down  # @M:dk-short
+    cmpl    $3000, %r11d
+    ja      .S10out                   # L > 3000 (16 s)  # @M:dk-long
+    movl    0x10(%rsi), %eax
+    movd    %eax, %xmm0               # xmm0 := from
+    subl    $0x3D800000, %eax         # 0.0625 .. 1.0 as bits: no NaN, no sign, no infinity gets through
+    cmpl    $0x02000000, %eax
+    ja      .S10out                   # @M:dk-from
+    movl    0x14(%rsi), %eax
+    movd    %eax, %xmm1               # xmm1 := floor
+    subl    $0x3D800000, %eax
+    cmpl    $0x02000000, %eax
+    ja      .S10out                   # @M:dk-floor
+    movabs  $0x0EBBB860, %rax         # AUDG holder
+    movq    0x0(%rax), %rax           # g = u64 [AUDG]
+    testq   %rax, %rax
+    jz      .S10out                   # @M:dk-audg
+    movl    0x1548(%rax), %eax        # tick
+    subl    %r10d, %eax               # eax := e (s32)
+    leal    375(%rax), %edi           # e + 375 (u32: everything outside the window is a large number)  # @M:dk-window
+    leal    375(%r11,%rdx), %esi      # 375 + L + up (<= 3750)
+    cmpl    %esi, %edi
+    jae     .S10out                   # over, or more than 2 s before t0  # @M:dk-over
+    cmpl    $128, %r8d
+    jae     .S10count                 # ids 128..255: counted, not touched  # @M:dk-id128
+    # gain at the first sample = b + sl * x (b xmm0, numerator of sl xmm1, divisor ecx 1..375, x eax)
+    testl   %eax, %eax
+    js      .S10flat                  # before t0: from  # @M:dk-before
+    cmpl    %ecx, %eax
+    jae     .S10notdown               # @M:dk-down-end
+    subss   %xmm0, %xmm1              # down: from + (floor - from) * e / down
+    jmp     .S10gain
+.S10notdown:
+    movaps  %xmm1, %xmm0              # b = floor
+    cmpl    %r11d, %eax
+    jb      .S10flat                  # @M:dk-up-begin
+    movl    $0x3F800000, %esi
+    movd    %esi, %xmm1
+    subss   %xmm0, %xmm1              # up: floor + (1 - floor) * (e - L) / up
+    movl    %edx, %ecx                # @M:dk-up-div
+    subl    %r11d, %eax               # @M:dk-up-x
+    jmp     .S10gain
+.S10flat:
+    xorps   %xmm1, %xmm1              # sl = 0
+.S10gain:
+    cvtsi2ssl %ecx, %xmm3
+    divss   %xmm3, %xmm1              # xmm1 := sl, per block
+    cvtsi2ssl %eax, %xmm3
+    mulss   %xmm1, %xmm3
+    addss   %xmm3, %xmm0              # xmm0 := gain at sample 0  # @M:dk-g0
+    movl    $0x3B800000, %esi         # 1/256
+    movd    %esi, %xmm3
+    mulss   %xmm3, %xmm1              # xmm1 := s, per sample  # @M:dk-per-sample
+    # xmm0 := {g, g+s, g+2s, g+3s}, xmm3 := 4s in all lanes
+    shufps  $0, %xmm0, %xmm0
+    shufps  $0, %xmm1, %xmm1          # {s, s, s, s}
+    xorps   %xmm2, %xmm2
+    unpcklps %xmm1, %xmm2             # {0, s, 0, s}
+    movaps  %xmm1, %xmm3
+    addps   %xmm3, %xmm3              # {2s, 2s, 2s, 2s}
+    xorps   %xmm4, %xmm4
+    movlhps %xmm3, %xmm4              # {0, 0, 2s, 2s}
+    addps   %xmm4, %xmm2
+    addps   %xmm2, %xmm0              # @M:dk-lanes
+    addps   %xmm3, %xmm3              # {4s, 4s, 4s, 4s}
+    # the player's channels: 1..8, each slot < 4096, a slot already done in this call is skipped
+    movabs  $0x0E142B98, %rax         # OUTG holder
+    movq    0x0(%rax), %rax           # o = u64 [OUTG]
+    testq   %rax, %rax
+    jz      .S10out                   # @M:dk-outg
+    movq    0x28(%rax), %rdi          # rdi := ob = u64 [o+0x28]
+    testq   %rdi, %rdi
+    jz      .S10out                   # @M:dk-ob
+    movzwl  0x78(%r13), %r10d         # r10 := channel count
+    leal    -1(%r10), %eax
+    cmpl    $7, %eax
+    ja      .S10out                   # not 1..8  # @M:dk-channels
+    xorl    %r11d, %r11d              # r11 := blocks lowered in this call
+    xorl    %ecx, %ecx                # rcx := channel
+.S10ch:
+    movzwl  0x08(%r13,%rcx,2), %eax   # rax := slot, read ONCE for the check and the address
+    cmpl    $4096, %eax
+    jae     .S10next                  # no slot (0xFFFF) or out of range  # @M:dk-slot
+    xorl    %edx, %edx
+.S10dup:
+    cmpl    %ecx, %edx
+    jae     .S10mul
+    cmpw    %ax, 0x08(%r13,%rdx,2)
+    je      .S10next                  # the same slot as an earlier channel: already done  # @M:dk-dup
+    incl    %edx
+    jmp     .S10dup
+.S10mul:
+    shlq    $10, %rax
+    addq    %rdi, %rax                # rax := ob + slot * 0x400
+    movaps  %xmm0, %xmm4              # every channel starts at the same gain  # @M:dk-restart
+    movl    $64, %edx                 # 64 x 4 samples = the 256 of the block  # @M:dk-count
+.S10mul4:
+    movups  (%rax), %xmm5
+    mulps   %xmm4, %xmm5
+    movups  %xmm5, (%rax)
+    addps   %xmm3, %xmm4              # @M:dk-step
+    addq    $16, %rax
+    decl    %edx
+    jnz     .S10mul4
+    incl    %r11d
+.S10next:
+    incl    %ecx
+    cmpl    %r10d, %ecx
+    jb      .S10ch
+    testl   %r11d, %r11d
+    jz      .S10out                   # no block lowered: not counted  # @M:dk-none
+.S10count:
+    lock incl 0x4800(%rbx,%r8,4)      # radio counter of this id (id < 256)  # @M:dk-counter
+.S10out:
     cmpl    $3, 0x2200(%rbx)          # hold_state == MUTING?
     jne     .S6step2
     cmpq    %r13, 0x2210(%rbx)        # wp == held_wp?
@@ -676,15 +829,32 @@ stage7d_gen:
     jne     .S6lasttick                # not HOLD -> normal path (7d: counters only)
     cmpl    $0, 0x2200(%rbx)           # hold_state == IDLE?
     jne     .S6lasttick                # already claimed/muting/done -> normal path (7d: counters only)
-    # clean start: ((u32 [wp+0x24] >> 16) & 0xFF) == 2 and u32 [wp+0x40] < 0x800
+    # clean start: ((u32 [wp+0x24] >> 16) & 0xFF) == 2 and (u32 [wp+0x40] < 0x800, or 7e: the resume rule below)
     movl    0x24(%r13), %eax
     shrl    $16, %eax
     andl    $0xFF, %eax
     cmpl    $2, %eax
     jne     .S6claim_refused
-    movl    0x40(%r13), %eax
+    movl    0x40(%r13), %eax           # position in samples (zero-extended)
     cmpl    $0x800, %eax
-    jae     .S6claim_refused
+    jb      .S6n4start                 # unsigned: a start, as in 7d  # @M:n4r-start
+    # 7e resume rule: the player and the buffer the host named (u64 resume_wp S+0x22A8, u64 resume_buf S+0x22B0; host-written
+    # in DONE, read only here), and at least 0x2000 samples of row k left. wp was dereferenced and buf passed the "buf == 0"
+    # check in step 6, so neither can equal a zero word. rdi = buf since step 6; r12 = k < n <= 128. Scratch: rax rcx.
+    # Why 0x2000: while a player is held the game's decoder still fills its spare buffer. It is never more than two chunks of 3840
+    # samples ahead of the position, so with 8192 left it cannot reach the end of the line, and the held player stays what it is
+    # in the middle of any line. Below 7680 it can be at its end while held: not proven harmless.
+    cmpq    0x22A8(%rbx), %r13         # wp == resume_wp ?  # @M:n4r-wp
+    jne     .S6claim_refused
+    cmpq    0x22B0(%rbx), %rdi         # buf == resume_buf ?  # @M:n4r-buf
+    jne     .S6claim_refused
+    movl    %r12d, %ecx
+    shlq    $5, %rcx                   # @M:n4r-row
+    movl    0x3100(%rbx,%rcx), %ecx    # row[k].samples (zero-extended)
+    addq    $0x2000, %rax              # position + 0x2000 (64-bit: no wrap)  # @M:n4r-margin
+    cmpq    %rcx, %rax                 # @M:n4r-cmp
+    ja      .S6claim_refused           # fewer than 0x2000 samples left  # @M:n4r-left
+.S6n4start:
     # atomic claim: hold_state 0 -> 1 (CLAIMING); lost -> normal path (7d: counters only)
     xorl    %eax, %eax                 # expected = 0
     movl    $1, %ecx                   # new = CLAIMING
@@ -786,4 +956,4 @@ stage7d_gen:
     popq    %rbp
     popq    %rbx
     ret
-    .size   stage7d_gen, .-stage7d_gen
+    .size   stage10_gen, .-stage10_gen

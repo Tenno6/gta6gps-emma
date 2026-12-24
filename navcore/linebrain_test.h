@@ -20,5 +20,6 @@ typedef struct { uint32_t flag; int n, line; double togo, off, gap, dest[2]; } l
  * needed for a new line id), why its gps_why. */
 int lbt_tick(lb_t *b, const lb_row *row, int feed, const lbt_reading *rd, const lbt_gps *gps, const double *pts,
              int npts, const char *why, int mode, lb_say *out);
+int lbt_state(const lb_t *b);           /* 1: a call is in the queue, 2: one is playing, 4: arrived or destination cleared */
 
 #endif

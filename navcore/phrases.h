@@ -30,23 +30,17 @@ typedef struct {
 } nav_clip_key_t;
 
 typedef struct {
+    uint32_t hash;          /* its id in the game's files; its outline is in businesses.bin (business.h) */
     const char *text;
     int clip;               /* "You have arrived at <place>" clip or -1 */
-    double bbox[4];         /* x0, y0, x1, y1 */
-    double center[2];       /* bbox centre (destination point for a place) */
-    int poly0, npoly;
 } nav_place_t;
-
-typedef struct { int v0, nv; } nav_poly_t;
 
 extern const nav_clip_t nav_clips[];
 extern const int nav_n_clips;
 extern const nav_clip_key_t nav_clip_keys[];
 extern const int nav_n_clip_keys;
-extern const nav_place_t nav_places[];
+extern const nav_place_t nav_places[];         /* sorted by hash */
 extern const int nav_n_places;
-extern const nav_poly_t nav_polys[];
-extern const double nav_poly_verts[][2];
 
 typedef struct {
     char text[NAV_TEXT_MAX];   /* full intended text (street names included) */
@@ -65,7 +59,6 @@ int nav_street_str(const nav_graph_t *g, int32_t st, char *buf, size_t n);   /* 
 int nav_ft_words(int ft, char *buf, size_t n);
 int nav_round_ladder_nearest(double dist_m, const int *ladder, int n);
 int nav_round_ladder_floor(double dist_m, const int *ladder, int n);   /* -1 = None */
-int nav_place_at(double x, double y);        /* smallest LOCATION outline containing (x, y), or -1 */
 
 extern const int NAV_TURN_LADDER[11];
 extern const int NAV_CONTINUE_LADDER[10];

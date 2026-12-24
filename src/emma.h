@@ -30,6 +30,15 @@
 #define PAD        512u
 #define CLIP_MAX   (HALF - PAD - 256u)
 #define RATE       48000.0
+#define H_RESWP    0x22A8u                  /* stage 7e cave: u64 resume_wp, u64 resume_buf */
+#define H_RESBUF   0x22B0u
+#define H_PLAN     0x4700u                  /* stage 10 cave, the radio drop: two plan copies of 32 bytes, u32 duck_seq, 256 counters */
+#define H_DUCK     0x4740u
+#define H_DCNT     0x4800u
+#define PLAN_LEN   32u
+#define PLAN_FADE  375u                     /* the cave's limits: down, up 1..375 ticks; down <= t1 - t0 <= 3000; gains 0.0625..1 */
+#define PLAN_MAX   3000u
+#define PLAN_GMIN  0.0625f
 
 /* ---------------------------------------------------------------- little-endian helpers */
 static inline uint16_t r16(const void *p) { uint16_t v; memcpy(&v, p, 2); return v; }
@@ -66,7 +75,11 @@ int  dbg_alloc(dbg_t *c, int pid, uint32_t len, uint64_t *addr);
 /* The ONLY function that writes to the game. The range gate runs first; a refusal is -1 with gate.refused counted and
  * nothing sent. */
 int  dbg_write(dbg_t *c, int pid, uint64_t addr, const void *data, size_t n);
-typedef struct { uint64_t code, state, ring; int live; unsigned refused; unsigned long writes; char last[120]; } gate_t;
+typedef struct { uint64_t code, state, ring; int live; unsigned refused; unsigned long writes; char last[120];
+                 uint64_t res_wp, res_buf;      /* the only non-zero values the resume words may get; 0 = closed (voice.c rearm) */
+                 uint32_t duck;                 /* the last duck_seq sent, 0 = off: its low bit names the plan copy in use */
+                 int plan_ok[2];                /* this copy holds a checked plan that was written since the last duck_seq */
+} gate_t;
 extern gate_t gate;                         /* live = a non-zero ver may be in the game: only the hold protocol's writes pass */
 
 /* ---------------------------------------------------------------- errors: one longjmp target per game session (main.c) */
@@ -121,6 +134,9 @@ int  voice_holding(void);
 void voice_release(double now, const char *reason);           /* host release once nothing plays and no menu is open */
 int  voice_stalled(void);
 const char *voice_halt(void);                                 /* not NULL: clean stop, the reason */
+int  voice_halt_soft(void);                                  /* ... and after a clean restore Emma may start over by herself */
+int  voice_ducking(void);                                     /* the radio is lowered or on its way back */
+void voice_radio_drop(int db);                                /* 0 = off, 6, 12, 18; from the next say on */
 int  voice_restore(void);                                     /* 1 = restored and verified; never throws */
 /* main.c: what became of the last say */
 void on_said(uint32_t seq, double said_t);

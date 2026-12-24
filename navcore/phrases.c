@@ -94,42 +94,6 @@ int nav_round_ladder_floor(double dist_m, const int *ladder, int n)
     return r;
 }
 
-static int point_in_poly(double x, double y, const nav_poly_t *p)
-{
-    int inside = 0, i, j = p->nv - 1;
-    const double (*v)[2] = nav_poly_verts + p->v0;
-    for (i = 0; i < p->nv; i++) {
-        double xi = v[i][0], yi = v[i][1], xj = v[j][0], yj = v[j][1];
-        if ((yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi)
-            inside = !inside;
-        j = i;
-    }
-    return inside;
-}
-
-int nav_place_at(double x, double y)
-{
-    int i, k, best = -1;
-    double best_area = 0;
-    for (i = 0; i < nav_n_places; i++) {
-        const nav_place_t *p = &nav_places[i];
-        const double *b = p->bbox;
-        int hit = 0;
-        if (!(b[0] <= x && x <= b[2] && b[1] <= y && y <= b[3]))
-            continue;
-        for (k = 0; k < p->npoly && !hit; k++)
-            hit = point_in_poly(x, y, &nav_polys[p->poly0 + k]);
-        if (hit) {
-            double area = (b[2] - b[0]) * (b[3] - b[1]);
-            if (best < 0 || area < best_area) {
-                best = i;
-                best_area = area;
-            }
-        }
-    }
-    return best;
-}
-
 static void onto(const nav_graph_t *g, const nav_maneuver_t *m, char *buf, size_t n)
 {
     char s[96];

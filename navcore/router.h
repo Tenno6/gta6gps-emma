@@ -11,7 +11,7 @@
 
 typedef struct {
     double x, y;
-    int place;              /* index into the place table (nav_place_*), or -1 */
+    int place;              /* index into nav_places, or -1 */
 } nav_dest_t;
 
 typedef struct {

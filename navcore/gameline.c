@@ -17,11 +17,23 @@
 #define UTURN_COST 30.0
 #define GRID_M 2.0
 #define KMIN 0.6
+#define UT_MIN 150.0        /* one U-turn: turn of one corner, of several together (deg) */
+#define UT_MAX 230.0
+#define UT_RUN_MAX 210.0
+#define UT_LEGS 60.0        /* ... its ways in and out apart (m), without a further test; its corners apart */
+#define UT_TIGHT 30.0
+#define UT_GAP 60.0
+#define UT_SIDE 40.0        /* the ways in and out looked at (m); at least UT_END of the line's ends */
+#define UT_END 8.0
+#define UT_LANE 200.0       /* its own turning lane may leave the street this far before it */
+#define OWN_TURN 45.0       /* a road's own bend: local turn at its junctions, how much straighter than every branch */
+#define OWN_CLEAR 25.0
 #define DIP 0.5
 #define PREFIX_NEAR (20 * GL_FT)
 #define PREFIX_Z 4.0
 #define PREFIX_M 200.0
 #define PAIR_M 30.0
+#define PAIR_UT 60.0        /* two U-turns: another gap in the same median is the same instruction */
 #define PAIR_BEHIND (100 * GL_FT)
 #define PAIR_AHEAD (100 * GL_FT)
 #define FORK_PAST_END 8.0
@@ -525,6 +537,8 @@ static double heading(const gl_route *rt, double s)
     return rt->h[i] + (k - i) * (rt->h[i + 1] - rt->h[i]);
 }
 
+double gl_approach(const gl_route *rt, const gl_call *m) { return heading(rt, m->has_cor ? m->c0 : m->s); }
+
 static int find_corners(gl_ctx *x, gl_route *rt)
 {
     gl_pt *smp = x->gsmp;
@@ -908,7 +922,7 @@ static gl_call mkcall(int kind, double s, int side, double angle, int32_t from, 
     gl_call m;
     memset(&m, 0, sizeof m);
     m.kind = kind; m.s = s; m.side = side; m.angle = angle; m.from = from; m.to = to; m.node = node; m.id = -1;
-    m.at = -1; m.own_k = -1; m.own_extra = -1;
+    m.at = -1; m.own_k = m.own_last = -1; m.own_extra = -1;
     if (cor) {
         m.has_cor = 1;
         m.c0 = cor->s0; m.c1 = cor->s1; m.ct = cor->turn;
@@ -936,24 +950,353 @@ static void use_window(gl_ctx *x, const gl_route *rt, double a, double b)
             x->used[j] = 1;
 }
 
+/* No node of the line between a and b carries another street's name. */
+static int same_road(const gl_route *rt, double a, double b, int32_t street)
+{
+    const nav_route_t *r = &rt->r;
+    int i;
+    for (i = 0; i < r->n; i++)
+        if (r->node[i] >= 0 && a <= r->cum[i] && r->cum[i] <= b && rt->raw[i] != NAV_NONE && rt->raw[i] != street)
+            return 0;
+    return 1;
+}
+
+/* Edge e is a road that counts beside ours: not a car park, track or private way, or one with another street's name. */
+static int real_road(const nav_graph_t *g, uint32_t e, int32_t street)
+{
+    const int32_t n = nav_street(g, ETO(g, e));
+    return !nav_is_minor(g, ETO(g, e)) || (n != NAV_NONE && n != street);
+}
+
+static int one_way(const nav_graph_t *g, uint32_t e)
+{
+    const int32_t back = nav_reverse_edge(g, e);
+    return !(back >= 0 && nav_routable(g, (uint32_t)back));
+}
+
+/* The line's road from a to b leads over an unnamed car park, track or private way. */
+static int over_drive(const nav_graph_t *g, const gl_route *rt, double a, double b)
+{
+    const nav_route_t *r = &rt->r;
+    int j;
+    for (j = 0; j < r->n - 1; j++) {
+        const uint32_t e = r->seg_edge[j];
+        if (r->cum[j] <= b && r->cum[j + 1] > a && nav_street(g, EFROM(g, e)) == NAV_NONE && nav_is_minor(g, EFROM(g, e))
+            && nav_street(g, ETO(g, e)) == NAV_NONE && nav_is_minor(g, ETO(g, e)))
+            return 1;
+    }
+    return 0;
+}
+
+/* The line's road from a to b, the way out of a corner (out) or into it: returns whether it is one-way all along; *name =
+ * name on all of it, *near = name nearest to the corner: 2 = `street`, 1 = none, 0 = another street's. */
+static int side_of(const nav_graph_t *g, const gl_route *rt, double a, double b, int32_t street, int out, int *name, int *near)
+{
+    const nav_route_t *r = &rt->r;
+    int one = 1, k, ne = r->n - 1;
+    *name = *near = 1;
+    for (k = 0; k < ne; k++) {
+        const int j = out ? k : ne - 1 - k;
+        uint32_t e;
+        int32_t n0, n1;
+        int v;
+        if (py_min(b, r->cum[j + 1]) - py_max(a, r->cum[j]) <= 2)
+            continue;
+        e = r->seg_edge[j];
+        if (!one_way(g, e))
+            one = 0;
+        n0 = nav_street(g, EFROM(g, e));
+        n1 = nav_street(g, ETO(g, e));
+        v = n0 == street || n1 == street ? 2 : n0 != NAV_NONE || n1 != NAV_NONE ? 0 : 1;
+        if (*near == 1)
+            *near = v;
+        *name = !*name || !v ? 0 : v > *name ? v : *name;
+    }
+    return one;
+}
+
+/* The decision node of corner k where the line's edges turn most, the first (last) of those within 10 deg; -1 without one. */
+static int bend_node(const gl_ctx *x, const gl_route *rt, int k, int last)
+{
+    const nav_route_t *r = &rt->r;
+    double top = -1;
+    int pass, i, at = -1;
+    for (pass = 0; pass < 2; pass++)
+        for (i = 0; i < x->ndec; i++) {
+            const int node = x->dec[i];
+            double t;
+            if (x->own[node] != k)
+                continue;
+            t = fabs(nav_angdiff(nav_edge_bearing(x->g, r->seg_edge[node - 1]), nav_edge_bearing(x->g, r->seg_edge[node])));
+            if (!pass)
+                top = t > top ? t : top;
+            else if (t >= top - 10 && (at < 0 || last))
+                at = node;
+        }
+    return at;
+}
+
+typedef struct { int32_t v[32]; int n; } gl_names;
+
+static int has_name(const gl_names *s, int32_t v)
+{
+    int i;
+    for (i = 0; i < s->n; i++)
+        if (s->v[i] == v)
+            return 1;
+    return 0;
+}
+
+static void add_name(gl_names *s, int32_t v)
+{
+    if (v != NAV_NONE && s->n < 32 && !has_name(s, v))
+        s->v[s->n++] = v;
+}
+
+/* The line's road from node index at on (step 1) or back (-1) for far m past the corner, its first edge at least, and not past
+ * node index stop (the turn there; -1: none). Returns whether it is one-way for the first 15 m, or all of it; the street names
+ * at its nodes but for at and stop: run the one-way part's, all. */
+static int way_of(const nav_graph_t *g, const gl_route *rt, int at, int step, double far, int stop, gl_names *run, gl_names *all)
+{
+    const nav_route_t *r = &rt->r;
+    const double s = r->cum[at];
+    int one = 1, ok = 1, i = at;
+    run->n = all->n = 0;
+    while (i != stop && i + step >= 0 && i + step < r->n && (i == at || fabs(r->cum[i] - s) < far - 2)) {
+        const uint32_t e = r->seg_edge[step > 0 ? i : i - 1];
+        int32_t n;
+        if (one && !one_way(g, e)) {
+            one = 0;
+            ok = !(fabs(r->cum[i] - s) < 15);
+        }
+        i += step;
+        n = nav_street(g, step > 0 ? ETO(g, e) : EFROM(g, e));
+        if (i != stop) {
+            add_name(all, n);
+            if (one)
+                add_name(run, n);
+        }
+    }
+    return ok;
+}
+
+/* Corner k (150-230 deg, ways in and out <= 30 m apart) leads back onto the road the line came on, by the road map alone and
+ * only as far as the turns (>= 45 deg) before and after it, so also right after turning onto that road: the line takes an edge
+ * of the way in the other way round; or it turns left (the other side of a divided road is there), and both ways are one-way
+ * and share a name, or one of them is and neither has any other name than one and the same. The way in also has the name of
+ * the road straight on, unless its own street goes back there too. */
+static int back_on(const gl_ctx *x, const gl_route *rt, int k)
+{
+    const nav_graph_t *g = x->g;
+    const nav_route_t *r = &rt->r;
+    const gl_corner *cor = rt->cor, *c = &cor[k];
+    const int at = bend_node(x, rt, k, 0), ne = r->n - 1;
+    int j, i, i1, o1, pre = -1, nxt = -1, again = 0;
+    gl_names a1, a, b1, b, on;
+    double s, h;
+    uint32_t e;
+    if (at < 0)
+        return 0;
+    s = r->cum[at];
+    for (j = at; j < ne; j++) {
+        int32_t back;
+        if (!(c->s1 + UT_SIDE - r->cum[j] > 2) || (back = nav_reverse_edge(g, r->seg_edge[j])) < 0)
+            continue;
+        for (i = 0; i < at; i++)
+            if (r->cum[i + 1] - c->s0 > 2 - UT_SIDE && r->seg_edge[i] == (uint32_t)back)
+                return 1;
+    }
+    for (j = k - 1; j >= 0 && pre < 0; j--)
+        if (fabs(cor[j].turn) >= 45)
+            pre = j;
+    for (j = k + 1; j < rt->ncor && nxt < 0; j++)
+        if (fabs(cor[j].turn) >= 45)
+            nxt = j;
+    i1 = way_of(g, rt, at, -1, s - c->s0 + UT_SIDE, pre < 0 ? -1 : bend_node(x, rt, pre, 0), &a1, &a);
+    o1 = way_of(g, rt, at, 1, c->s1 - s + UT_SIDE, nxt < 0 ? -1 : bend_node(x, rt, nxt, 1), &b1, &b);
+    if (c->turn < 0 || !(i1 || o1))
+        return 0;
+    if (!(i1 && o1))
+        return a.n == 1 && b.n == 1 && a.v[0] == b.v[0];
+    h = heading(rt, py_max(0, s - 15));
+    on.n = 0;
+    for (e = g->nodes[r->node[at]].first; e < g->nodes[r->node[at]].first + g->nodes[r->node[at]].nout; e++)
+        if (other_branch(g, r, at, e)) {
+            const double t = fabs(nav_angdiff(h, nav_edge_bearing(g, e)));
+            const int32_t n = nav_street(g, ETO(g, e));
+            if (t < 30)
+                add_name(&on, n);
+            again |= t > 135 && n != NAV_NONE && has_name(&a, n);
+        }
+    for (j = 0; j < b1.n; j++)
+        if (has_name(&a1, b1.v[j]) || (!again && has_name(&on, b1.v[j])))
+            return 1;
+    return 0;
+}
+
+/* A way leads on where we turn back: within 90 deg of the line's heading at a leaves a branch of the same street (from
+ * 200 m before a on: the turning lane's start) or any real road (from a on). Else the road itself turns back there. */
+static int goes_on(const nav_graph_t *g, const gl_route *rt, double a, double b, int32_t street)
+{
+    const nav_route_t *r = &rt->r;
+    double h = heading(rt, a);
+    int i;
+    for (i = 1; i < r->n - 1; i++) {
+        double s = r->cum[i];
+        uint32_t e;
+        if (r->node[i] < 0 || !(a - UT_LANE <= s && s <= b))
+            continue;
+        for (e = g->nodes[r->node[i]].first; e < g->nodes[r->node[i]].first + g->nodes[r->node[i]].nout; e++)
+            if (other_branch(g, r, i, e) && fabs(nav_angdiff(h, nav_edge_bearing(g, e))) < 90
+                && (nav_street(g, ETO(g, e)) == street || (s >= a - 8 && !nav_is_minor(g, ETO(g, e)))))
+                return 1;
+    }
+    return 0;
+}
+
+static double next_corner(const gl_route *rt, double b)
+{
+    double nxt = rt->r.length;
+    int i;
+    for (i = 0; i < rt->ncor; i++)
+        if (rt->cor[i].s0 >= b && rt->cor[i].s0 < nxt)
+            nxt = rt->cor[i].s0;
+    return nxt;
+}
+
+/* The last corner of the U-turn that starts with corner k, or -1 (then the plain turns stay).
+ * Tight: one corner of 150-230 deg with the ways in and out <= 30 m apart, no ramp, that leads back onto its own road
+ * (back_on); or the name nearest to the corner on both is that street's, or both are one-way and it is none, and no other
+ * street follows.
+ * Divided road: corners in one sense, <= 60 m apart, together 150-210 deg (one corner: to 230), the ways in and out <= 60 m
+ * apart, both one-way and both with that street's name. A turning lane or slip (ramp) may lie on the way if every named node
+ * there carries that street's name and the way out is the street itself again. More than 30 m apart, a way must lead on where
+ * we turn back, and the turn not lead over a car park or private way. */
+static int uturn_run(const gl_ctx *x, const gl_route *rt, int k)
+{
+    const nav_route_t *r = &rt->r;
+    const gl_corner *cor = rt->cor;
+    double total = 0.0;
+    int m, i;
+    for (m = k; m < rt->ncor; m++) {
+        int first = -1, last = -1, ramps = 0, i1, iall, inear, o1, oall, onear;
+        int32_t nf;
+        double leg, len = r->length;
+        gl_corner c;
+        if (m > k && (cor[m].s0 - cor[m - 1].s1 > UT_GAP || cor[m].turn * cor[k].turn < 0))
+            return -1;
+        total += cor[m].turn;
+        if (fabs(total) > (m == k ? UT_MAX : UT_RUN_MAX))
+            return -1;
+        for (i = 0; i < x->ndec; i++) {
+            int node = x->dec[i];
+            if (x->own[node] < k || x->own[node] > m)
+                continue;
+            if (first < 0) first = node;
+            last = node;
+            ramps |= rt->mw.ramp[node];
+        }
+        if (fabs(total) < UT_MIN || first < 0)
+            continue;
+        c.s0 = cor[k].s0; c.s1 = cor[m].s1; c.turn = total;
+        leg = legs(rt, &c);
+        if (m == k && leg <= UT_TIGHT && !ramps && back_on(x, rt, k))
+            return m;
+        nf = nav_mw_name_back(r, rt->mw.names, first);
+        if (nf == NAV_NONE || nav_mw_name_ahead(r, rt->mw.names, last) != nf)
+            continue;
+        if (leg > UT_LEGS || (ramps && (rt->mw.ramp[last] || !same_road(rt, c.s0, c.s1, nf))))
+            continue;
+        i1 = side_of(x->g, rt, py_max(0, c.s0 - UT_SIDE), py_max(c.s0, UT_END), nf, 0, &iall, &inear);
+        o1 = side_of(x->g, rt, py_min(c.s1, len - UT_END), py_min(c.s1 + UT_SIDE, len), nf, 1, &oall, &onear);
+        if (i1 && o1 && iall == 2 && oall == 2 && (leg <= UT_TIGHT || (goes_on(x->g, rt, c.s0, c.s1, nf) && !over_drive(x->g, rt, c.s0, c.s1))))
+            return m;
+        if (m == k && leg <= UT_TIGHT && !ramps && ((inear == 2 && onear == 2) || (i1 && o1 && inear && onear))) {
+            const int32_t to = street_after(rt, c.s1, next_corner(rt, c.s1));
+            if (to == NAV_NONE || to == nf)
+                return m;
+        }
+    }
+    return -1;
+}
+
+/* A road's own bend: at none of its junctions the line turns >= 45 deg within +-15 m, and our way on is straighter than
+ * every other branch by 25 deg: a real road against the whole bend, a car park or private way at the junction itself. No real
+ * road goes on ahead (< 60 deg) at a junction beside it (35 m before to 10 m after) unless our next 40 m are straighter. */
+static int own_bend(const nav_graph_t *g, const gl_route *rt, const gl_corner *c, const int *ins, int nins, int32_t street)
+{
+    const nav_route_t *r = &rt->r;
+    double a = heading(rt, c->s0);
+    int j, i;
+    for (j = 0; j < nins; j++) {
+        int32_t n;
+        double t, h;
+        uint32_t e;
+        i = ins[j];
+        n = r->node[i];
+        t = local_turn(rt, c, r->cum[i]);
+        h = heading(rt, py_max(c->s0, r->cum[i] - 15));
+        if (t >= OWN_TURN)
+            return 0;
+        for (e = g->nodes[n].first; e < g->nodes[n].first + g->nodes[n].nout; e++) {
+            const int real = real_road(g, e, street);
+            if (other_branch(g, r, i, e)
+                && !((real ? fabs(c->turn) : t) + OWN_CLEAR < fabs(nav_angdiff(real ? a : h, nav_edge_bearing(g, e)))))
+                return 0;
+        }
+    }
+    for (i = 1; i < r->n - 1; i++) {
+        const double s = r->cum[i];
+        double h, ours;
+        uint32_t e;
+        int owned = 0;
+        if (r->node[i] < 0 || !(c->s0 - 35 <= s && s <= c->s1 + 10))
+            continue;
+        for (j = 0; j < nins; j++)
+            owned |= ins[j] == i;
+        if (owned)
+            continue;
+        h = heading(rt, py_max(0, s - 15));
+        ours = fabs(heading(rt, py_min(r->length, s + 40)) - h);
+        for (e = g->nodes[r->node[i]].first; e < g->nodes[r->node[i]].first + g->nodes[r->node[i]].nout; e++)
+            if (other_branch(g, r, i, e) && real_road(g, e, street)
+                && fabs(nav_angdiff(h, nav_edge_bearing(g, e))) < py_min(60, ours))
+                return 0;
+    }
+    return 1;
+}
+
 /* D5.2-D5.5: at most one call per corner. x->used = node indexes those corners use up. */
 static int corner_calls(gl_ctx *x, gl_route *rt, gl_call *calls)
 {
     const nav_graph_t *g = x->g;
     const nav_route_t *r = &rt->r;
     const uint8_t *ramp = rt->mw.ramp;
-    int k, n = 0, i, j;
+    int k, n = 0, i, j, last = -1;         /* last: the last corner of the U-turn before */
     int *ins = x->dec + x->ndec;           /* scratch behind dec (dec has room for 2 x cap) */
     owners(x, rt, rt->cor, rt->ncor);
     memset(x->used, 0, (size_t)r->n);
     for (k = 0; k < rt->ncor && n < GL_NM - 2; k++) {
-        const gl_corner *c = &rt->cor[k];
-        double a = c->s0, b = c->s1, t = c->turn, nxt, s;
-        int nins = 0, rev0 = -1, side, kind, all_ramp, extra = -1;
+        gl_corner cc = rt->cor[k];
+        const gl_corner *c = &cc;
+        double a, b, t, nxt, s;
+        int nins = 0, rev0 = -1, side, kind, all_ramp, extra = -1, end;
         int32_t nf, ah;
         gl_call m;
+        if (k <= last)
+            continue;
+        end = uturn_run(x, rt, k);
+        last = end < 0 ? k : end;
+        if (end > k) {
+            double turns[64];                       /* corners of >= 15 deg, together <= 210 */
+            for (i = k; i <= end; i++)
+                turns[i - k] = rt->cor[i].turn;
+            cc.s1 = rt->cor[end].s1;
+            cc.turn = gl_py_sum(turns, end - k + 1);
+        }
+        a = c->s0; b = c->s1; t = c->turn;
         for (i = 0; i < x->ndec; i++)
-            if (x->own[x->dec[i]] == k)
+            if (x->own[x->dec[i]] >= k && x->own[x->dec[i]] <= last)
                 ins[nins++] = x->dec[i];
         for (i = 0; i < rt->nrev; i++) {
             int v = rt->reversed[i];
@@ -961,15 +1304,13 @@ static int corner_calls(gl_ctx *x, gl_route *rt, gl_call *calls)
         }
         if (fabs(t) < 20 || (a < 1 && b < 3))
             continue;
-        nxt = r->length;
-        for (i = 0; i < rt->ncor; i++)
-            if (rt->cor[i].s0 >= b && rt->cor[i].s0 < nxt)
-                nxt = rt->cor[i].s0;
+        nxt = next_corner(rt, b);
         side = t > 0 ? NAV_SIDE_LEFT : NAV_SIDE_RIGHT;
         if (rev0 >= 0 && fabs(t) >= 130 && legs(rt, c) <= 30) {       /* turning round in the road: needs no junction */
             m = mkcall(MK_UTURN, a, side, t, nav_mw_name_back(r, rt->mw.names, rev0),
                        nav_mw_name_ahead(r, rt->mw.names, rev0), -1, c);
             m.own_k = k;
+            m.own_last = last;
             calls[n++] = m;
             use_window(x, rt, a, b);
             continue;
@@ -977,13 +1318,13 @@ static int corner_calls(gl_ctx *x, gl_route *rt, gl_call *calls)
         if (nins) {
             double top = 0, w;
             for (j = 0; j < nins; j++) {
-                w = local_turn(rt, c, r->cum[ins[j]]);
+                w = local_turn(rt, &rt->cor[x->own[ins[j]]], r->cum[ins[j]]);
                 if (j == 0 || w > top)
                     top = w;
             }
             i = ins[0];
             for (j = 0; j < nins; j++)
-                if (local_turn(rt, c, r->cum[ins[j]]) >= top - 10) { i = ins[j]; break; }
+                if (local_turn(rt, &rt->cor[x->own[ins[j]]], r->cum[ins[j]]) >= top - 10) { i = ins[j]; break; }
             s = py_min(py_max(r->cum[i], a), b);
         } else {                                                        /* D5.3: the road changes just before the corner */
             int pre = -1;
@@ -1003,8 +1344,8 @@ static int corner_calls(gl_ctx *x, gl_route *rt, gl_call *calls)
         }
         nf = nav_mw_name_back(r, rt->mw.names, ins[0]);
         ah = nav_mw_name_ahead(r, rt->mw.names, ins[nins - 1]);
-        all_ramp = 1;
-        for (j = 0; j < nins; j++)
+        all_ramp = end < 0;
+        for (j = 0; all_ramp && j < nins; j++)
             if (!(ramp[ins[j] - 1] && ramp[ins[j]])) { all_ramp = 0; break; }
         if (all_ramp) {
             int any = 0;
@@ -1017,17 +1358,13 @@ static int corner_calls(gl_ctx *x, gl_route *rt, gl_call *calls)
             }
         }
         kind = fabs(t) >= 45 ? MK_TURN : MK_SLIGHT;
-        if (150 <= fabs(t) && fabs(t) <= 230 && nf != NAV_NONE && ah == nf) {
-            int anyr = 0;
-            for (j = 0; j < nins; j++)
-                if (ramp[ins[j]]) { anyr = 1; break; }
-            if (!anyr && legs(rt, c) <= 30)
-                kind = MK_UTURN;
-        }
-        if (kind == MK_SLIGHT && nf != NAV_NONE && ah == nf) {
-            int all = 1;
-            for (j = 0; j < nins; j++)
-                if (!nav_mw_straightest(g, r, ins[j], heading(rt, a), t)) { all = 0; break; }
+        if (end >= 0)
+            kind = MK_UTURN;
+        if (kind != MK_UTURN && nf != NAV_NONE && ah == nf) {
+            int all = own_bend(g, rt, c, ins, nins, nf);
+            if (!all && kind == MK_SLIGHT)
+                for (all = 1, j = 0; j < nins; j++)
+                    if (!nav_mw_straightest(g, r, ins[j], heading(rt, a), t)) { all = 0; break; }
             if (all) {
                 for (j = 0; j < nins; j++)
                     x->used[ins[j]] = 1;
@@ -1038,6 +1375,7 @@ static int corner_calls(gl_ctx *x, gl_route *rt, gl_call *calls)
             side = fork_name(g, rt, i, side);
         m = mkcall(kind, s, side, t, nf, street_after(rt, b, nxt), r->node[i], c);
         m.own_k = k;
+        m.own_last = last;
         m.own_extra = extra;
         m.at = i;
         calls[n++] = m;
@@ -1050,7 +1388,7 @@ static int corner_calls(gl_ctx *x, gl_route *rt, gl_call *calls)
 
 static int in_own(const gl_ctx *x, const gl_call *m, int i)
 {
-    return m->has_cor && ((m->own_k >= 0 && x->own[i] == m->own_k) || m->own_extra == i);
+    return m->has_cor && ((m->own_k >= 0 && x->own[i] >= m->own_k && x->own[i] <= m->own_last) || m->own_extra == i);
 }
 
 static int past(const gl_call *m, double s) { return s > m->c1 + FORK_PAST_END || s > m->s + FORK_PAST_CALL; }
@@ -1072,14 +1410,18 @@ static int node_calls(gl_ctx *x, gl_route *rt, gl_call *calls, int n)
     for (i = 1; i < r->n - 1; i++) {
         double s = r->cum[i];
         int32_t nf, nt;
-        int kind = MK_NONE, side = NAV_SIDE_NONE, same = 0, ninside = 0;
+        int kind = MK_NONE, side = NAV_SIDE_NONE, same = 0, ninside = 0, ut = 0;
         if (r->node[i] < 0 || s < 1 || r->length - s < 1)
             continue;
         nf = nav_mw_name_back(r, names, i);
         nt = nav_mw_name_ahead(r, names, i);
         for (k = 0; k < nt_; k++)
-            if (turns[k].c0 - 8 <= s && s <= turns[k].c1 + 30)
+            if (turns[k].c0 - 8 <= s && s <= turns[k].c1 + 30) {
                 ninside++;
+                ut |= turns[k].kind == MK_UTURN && s <= turns[k].c1 + 8;
+            }
+        if (ut && hw[i - 1] != hw[i])
+            continue;                                             /* the turning lane of a U-turn: no exit, no merge */
         if (hw[i - 1] && !hw[i]) {
             int j = -1;
             kind = MK_EXIT;
@@ -1180,6 +1522,49 @@ static int thin(const gl_call *calls, int n, gl_call *out)
     return m;
 }
 
+/* The call m only leaves its own street for a lane beside it: what goes on ahead (< 60 deg) at its junctions is that same
+ * street, by name, and nothing else is. */
+static int splits(const gl_ctx *x, const gl_route *rt, const gl_call *m)
+{
+    const nav_graph_t *g = x->g;
+    const nav_route_t *r = &rt->r;
+    int i, on = 0;
+    for (i = 1; i < r->n - 1; i++) {
+        double h;
+        uint32_t e;
+        if (m->has_cor ? !in_own(x, m, i) : r->node[i] < 0 || r->cum[i] != m->s)
+            continue;
+        h = heading(rt, py_max(0, r->cum[i] - 15));
+        for (e = g->nodes[r->node[i]].first; e < g->nodes[r->node[i]].first + g->nodes[r->node[i]].nout; e++)
+            if (other_branch(g, r, i, e) && fabs(nav_angdiff(h, nav_edge_bearing(g, e))) < 60) {
+                if (nav_street(g, ETO(g, e)) == m->from)
+                    on = 1;
+                else if (real_road(g, e, m->from))
+                    return 0;
+            }
+    }
+    return on;
+}
+
+/* D5.4: the lane that leaves a street only for a U-turn on it is part of the U-turn: a slight or exit <= 200 m before it, to
+ * the same side, where the way not taken is that street going on, with nothing but its name in between, is no call. */
+static int turning_lanes(const gl_ctx *x, const gl_route *rt, gl_call *calls, int n)
+{
+    int k, j, m = 0;
+    for (k = 0; k < n; k++) {
+        const gl_call c = calls[k];
+        if (c.kind == MK_SLIGHT || c.kind == MK_EXIT) {
+            for (j = k + 1; j < n && calls[j].kind != MK_UTURN; j++)
+                ;
+            if (j < n && calls[j].s - c.s <= UT_LANE && c.side == calls[j].side && c.from != NAV_NONE
+                && c.from == calls[j].from && same_road(rt, c.s, calls[j].s, c.from) && splits(x, rt, &c))
+                continue;
+        }
+        calls[m++] = c;
+    }
+    return m;
+}
+
 static int roundabouts(const nav_graph_t *g, const gl_route *rt, gl_call *calls, int n)
 {
     const nav_route_t *r = &rt->r;
@@ -1231,6 +1616,7 @@ static void line_calls(gl_ctx *x, gl_route *rt)
     n = corner_calls(x, rt, calls);
     n = node_calls(x, rt, calls, n);
     sort_calls(calls, n);
+    n = turning_lanes(x, rt, calls, n);
     for (;;) {
         int k, bad = -1;
         m = thin(calls, n, out);
@@ -1306,7 +1692,12 @@ static int call_class(int kind)
     return kind == MK_UTURN ? 2 : kind == MK_CONTINUE ? 3 : kind == MK_ARRIVE ? 4 : 1;
 }
 
-static int may_pair(const gl_call *a, const gl_call *b)
+double gl_pair_m(const gl_call *a, const gl_call *b)
+{
+    return fabs(a->angle) >= 130 && fabs(b->angle) >= 130 ? PAIR_UT : PAIR_M;
+}
+
+int gl_may_pair(const gl_call *a, const gl_call *b)
 {
     int ut = (a->kind == MK_TURN && b->kind == MK_UTURN) || (a->kind == MK_UTURN && b->kind == MK_TURN);
     if (call_class(a->kind) != call_class(b->kind) && !(fabs(a->angle) >= 130 && fabs(b->angle) >= 130 && ut))
@@ -1346,7 +1737,7 @@ void gl_pair(gl_ctx *x, const gl_route *old, double s_old, const gl_route *neu, 
             const gl_call *b = &neu->ms[j];
             double d = 0.0;
             gl_found f;
-            if (!may_pair(a, b) || fabs(b->s - s_new - da) > py_max(PAIR_AHEAD, 0.2 * da))
+            if (!gl_may_pair(a, b) || fabs(b->s - s_new - da) > py_max(PAIR_AHEAD, 0.2 * da))
                 continue;
             if (a->kind != MK_ARRIVE) {
                 double ax, ay, bx, by;
@@ -1354,7 +1745,7 @@ void gl_pair(gl_ctx *x, const gl_route *old, double s_old, const gl_route *neu, 
                 gl_at(neu, b->s, &bx, &by);
                 d = py_hypot(ax - bx, ay - by);
             }
-            if (d <= PAIR_M && n < NFOUND) {
+            if (d <= gl_pair_m(a, b) && n < NFOUND) {
                 f.d = round1(d); f.b = b->id; f.a = a->id;
                 for (k = n; k > 0 && found_less(&f, &found[k - 1]); k--)
                     found[k] = found[k - 1];

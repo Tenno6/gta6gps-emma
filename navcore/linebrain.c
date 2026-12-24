@@ -15,6 +15,7 @@
 #include "sentences.h"
 #include "announcer.h"      /* CALL_* (the enum only) */
 #include "phrases.h"        /* places */
+#include "business.h"
 
 #define FT GL_FT
 /* announcer */
@@ -23,7 +24,6 @@
 #define PREP_MAX (2640 * FT)
 #define EARLY_TIME 45.0
 #define EARLY_MIN_SPEED 15.0
-#define NOW_TIME 5.0
 #define NOW_MIN 35.0
 #define THEN_TIME 8.0
 #define THEN_MIN 100.0
@@ -35,6 +35,9 @@
 #define ARRIVED_DIST 10.0
 #define NOW_AUDIO 0.5
 #define NOW_MARGIN 1.5
+#define WARN_MARGIN 0.5                 /* the same for a turn an earlier call has announced (SPEC-9 15), */
+#define WARN_V 10.0                     /* the car counted as at least this fast, it may speed up again (m/s), */
+#define WARN_WAIT 2.5                   /* and at most this much later than with NOW_MARGIN (s) */
 #define STOP_REARM 20.0
 /* navigator */
 #define SPEED_WINDOW 1.5
@@ -68,7 +71,21 @@
 #define E5_DEG 45.0
 #define E5_BEHIND 60.0
 #define GAP2D_MAX 30.0
+#define FAR_MAX (300 * FT)              /* at a business the line may end this far from it (SPEC-9 14) */
+#define FAR_LEFT (660 * FT)            /* this far from it the car has left: a new trip */
+#define FAR_DZ 5.0                     /* car above or below the line's end: another road */
+#define FAR_MOVED (150 * FT)           /* the same waypoint back, the car still this near to where it was said: not a new trip */
+#define BLINK_S 3.0                    /* nor when it is back this soon */
+#define NOLINE_FREE_S 10.0             /* as main.c: no line for this long lets go of the game's voice */
 #define NOLINE_S 5.0
+#define PAIR_BEHIND (100 * FT)         /* D6, as gameline.c */
+#define PAIR_AHEAD (100 * FT)
+#define LOST_S 5.0                     /* a said call the new line does not have keeps its marks this long, for the line after it */
+#define LOST_N 8
+#define PAST_M 6.0                      /* driven straight on over a call's place: this far past it (m) */
+#define PAIR_SAME 12.0                  /* past a call's place, only a call this near is the same one (m) */
+#define NOW_AGAIN 8.0                  /* its now call said this recently: the distance ahead may differ this much more (m) */
+#define NOW_SLACK 60.0
 /* nav8 */
 #define WP_MAX 20000.0
 #define WP_TINY 1e-3
@@ -78,6 +95,7 @@
 #define LINE_ARRIVAL_M (100 * 0.3048)
 
 #define BIT(call) (1u << (call))
+#define WARNED 0x80u                    /* in done and spoken: a call that names this turn was handed off before its now call */
 #define ALL_CALLS (BIT(CALL_NOW) | BIT(CALL_PREPARE) | BIT(CALL_EARLY) | BIT(CALL_CONTINUE))
 #define OUT_CAP (1 << 20)
 
@@ -89,9 +107,15 @@ typedef struct {
     uint8_t has_early[GL_NM];
     double early_t[GL_NM];
     int early_ft[GL_NM];
+    uint8_t has_now[GL_NM];
+    double now_t[GL_NM];                                 /* when the now call was handed off */
     int arrived, stopped, rearm;
     double stopped_since;
+    int wait_mid;                                        /* its now call is due, but it was announced: waits for the shorter margin */
+    double wait_t;
 } ann_t;
+
+typedef struct { gl_call m; double x, y, ahead, odo, t, early_t, now_t, h; int early_ft; uint8_t marks, has_early, has_now; } lost_t;
 
 typedef struct { int call, mid, has_dist, spoken_ft, priority; double t, dist, speed; st_sent ph; } callout_t;
 
@@ -114,13 +138,20 @@ struct lb {
     int *map;
     char *out_buf;
     ann_t *ann[2];
+    biz_table_t biz;            /* empty = no business is ever named */
     uint32_t seq;
+    int far_done;               /* arrived there, until the car has left or a new waypoint: 1 = at the end of a line far from the business, 2 = any other */
+    int far_said;               /* and the arrival line was handed off */
+    double far_x, far_y, far_cx, far_cy;        /* the destination; the car on arrival */
+    int far_moved;              /* the car has been more than FAR_MOVED from there since */
     /* ---- everything below is cleared by lb_reset ---- */
     int cleared_from_here;
     /* LineNavigator */
     int have_dest;
     double dest_x, dest_y;
     int place;
+    const char *business;       /* its arrival clip, NULL = at none (SPEC-9 14) */
+    int on_icon;
     int cur_rt, have_route, route_serial;
     int cur_ann, have_ann;
     double s;
@@ -134,6 +165,9 @@ struct lb {
     double changed_t, gap2d, line_dest_x, line_dest_y;
     int has_gap;
     double driven, ut_mark, ut;
+    double odo;                 /* as driven, but never set back while following */
+    lost_t lost[LOST_N];        /* said calls the line lost, oldest first */
+    int nlost;
     int has_ut_mark, has_ut;
     int done, first_route;
     double hist_t[NHIST], hist_x[NHIST], hist_y[NHIST];
@@ -157,7 +191,9 @@ struct lb {
     /* Brain */
     int has_prev_ok, prev_bad, in_vehicle, gen, finished;
     int dest_slot;              /* the destination comes from the GPS slot (SPEC-9 11) */
-    double prev_x, prev_y, t, pos_x, pos_y;
+    double prev_x, prev_y, t, pos_x, pos_y, pos_z, bare_t;
+    int bare;                   /* no waypoint since bare_t */
+    int quiet;                  /* lb_quiet */
     int has_pos;
     int skip_n, skip_mid[4];
     double skip_t[4];
@@ -513,6 +549,9 @@ static void drop(lb_t *b, item_t *it, double now, const char *why)
         ann(b)->has_early[c->mid] = 0;
     rollback(b, it);
     write_call(b, it, now, &c->ph, why, 0, 0);
+    if (c->call == CALL_NOW && c->mid >= 0 && b->have_ann && it->route_serial == b->route_serial
+        && call_at(b, c->mid)->kind == MK_UTURN && strncmp(why, "passed", 6) && strncmp(why, "no longer", 9))
+        ann(b)->done[c->mid] &= (uint8_t)~BIT(CALL_NOW);    /* E3: a U-turn's only call stays due until the car is there */
 }
 
 static double s_now(const lb_t *b) { return b->s + b->driven; }
@@ -643,6 +682,12 @@ static void uturn_started(lb_t *b, double now)
     b->has_ut = b->has_ut_mark = 1;
 }
 
+static void warned(ann_t *a, int mid)
+{
+    a->done[mid] |= WARNED;                              /* in both, so a changed line carries it as it does a said call */
+    a->spoken[mid] |= WARNED;
+}
+
 static void q_start(lb_t *b, item_t *it, double now, int check)
 {
     check_t r;
@@ -697,7 +742,17 @@ static void q_start(lb_t *b, item_t *it, double now, int check)
             for (i = 0; i < m->n; i++)
                 ann(b)->spoken[m->mid[i]] |= m->bits[i];
         ann(b)->spoken[c->mid] |= (uint8_t)BIT(c->call);
+        if (c->call == CALL_PREPARE || c->call == CALL_EARLY)
+            warned(ann(b), c->mid);
+        else if (c->call == CALL_NOW && st_has_then(&r.ph) && c->mid + 1 < nms(b))
+            warned(ann(b), c->mid + 1);
+        if (c->call == CALL_NOW) {
+            ann(b)->has_now[c->mid] = 1;
+            ann(b)->now_t[c->mid] = now;
+        }
     }
+    if (c->call == CALL_ARRIVED)
+        b->far_said = 1;
     b->playing = 1;
     b->end = now + r.ph.dur;
     write_call(b, it, now, &r.ph, NULL, r.has_d, r.d);
@@ -881,6 +936,18 @@ static const gl_call *then_of(const lb_t *b, int i, double v)
     return NULL;
 }
 
+/* how far before the call m its now call (dur seconds long) is due, without LEAD */
+static double now_dist(double v, double dur) { return py_max(v * (dur + NOW_AUDIO + NOW_MARGIN), NOW_MIN); }
+
+/* the same for a turn the driver has heard of: a shorter margin. Exits, merges and U-turns keep the full one: at speed, or missed at
+ * the first gap */
+static double now_dist_warned(const gl_call *m, double v, double dur)
+{
+    if (m->kind != MK_TURN && m->kind != MK_SLIGHT)
+        return now_dist(v, dur);
+    return py_min(py_max(v, WARN_V) * (dur + NOW_AUDIO + WARN_MARGIN), now_dist(v, dur));
+}
+
 static void callout(callout_t *c, double now, int call, int mid, double d, double v, int ft, int prio)
 {
     c->t = now; c->call = call; c->mid = mid; c->has_dist = 1; c->dist = d; c->speed = v; c->spoken_ft = ft;
@@ -918,11 +985,10 @@ static int ann_update_(lb_t *b, double now, double s, double v, callout_t *out)
     m = call_at(b, i);
     d = m->s - s;
     prev_s = i > 0 ? call_at(b, i - 1)->s : 0.0;
-    d_now = py_max(v * NOW_TIME, NOW_MIN);
     if (m->kind == MK_ARRIVE) {                                                 /* ---- arrival ---- */
         if (d <= py_max(ARRIVED_DIST, v * 1.0) || s >= route(b)->r.length - 3) {
             a->arrived = 1;
-            st_arrived(b->place >= 0 ? nav_places[b->place].text : NULL, &out->ph);
+            st_arrived(b->business, b->on_icon, b->place >= 0 ? nav_places[b->place].text : NULL, &out->ph);
             callout(out, now, CALL_ARRIVED, m->id, d, v, -1, 3);
             return 1;
         }
@@ -938,7 +1004,7 @@ static int ann_update_(lb_t *b, double now, double s, double v, callout_t *out)
         }
     }
     /* ---- after-turn "continue for N" ---- */
-    if (!(a->done[m->id] & BIT(CALL_CONTINUE)) && CONT_AFTER0 <= s - prev_s && s - prev_s <= CONT_AFTER1) {
+    if (a->wait_mid != m->id && !(a->done[m->id] & BIT(CALL_CONTINUE)) && CONT_AFTER0 <= s - prev_s && s - prev_s <= CONT_AFTER1) {
         double prep = prep_dist(v);
         if (d >= CONT_MIN && d - prep > v * 8) {
             ft = st_cont(d - lead, &out->ph);
@@ -955,15 +1021,27 @@ static int ann_update_(lb_t *b, double now, double s, double v, callout_t *out)
         return 0;
     then_m = then_of(b, i, v);
     st_now(&b->g, m, then_m, &nsel, &then_chosen);
-    d_now = py_max(v * (nsel.dur + NOW_AUDIO + NOW_MARGIN), NOW_MIN);
-    if (d <= d_now + lead) {                                                    /* ---- now ---- */
+    d_now = now_dist(v, nsel.dur);
+    if (d <= d_now + lead || a->wait_mid == m->id) {                            /* ---- now ---- */
+        int again = 0;
         if (a->stopped && now - a->stopped_since > STOP_REARM && (a->done[m->id] & BIT(CALL_NOW)))
             a->rearm = m->id;
         if (a->rearm == m->id && raw_v > 2.5) {
             a->rearm = -1;
             a->done[m->id] &= (uint8_t)~BIT(CALL_NOW);
+            again = 1;
         }
         if (!(a->done[m->id] & BIT(CALL_NOW)) && a->rearm != m->id) {
+            /* announced before: later. Not with a call in the queue, which would then start in front of this one */
+            if ((a->spoken[m->id] & WARNED) && !again && !b->waiting && d > now_dist_warned(m, v, nsel.dur) + lead) {
+                if (a->wait_mid != m->id) {
+                    a->wait_mid = m->id;
+                    a->wait_t = now;
+                }
+                if (now - a->wait_t < WARN_WAIT)
+                    return 0;
+            }
+            a->wait_mid = -1;
             a->done[m->id] |= (uint8_t)ALL_CALLS;
             if (then_chosen)
                 a->done[then_m->id] |= (uint8_t)(BIT(CALL_PREPARE) | BIT(CALL_EARLY) | BIT(CALL_CONTINUE));
@@ -1065,7 +1143,7 @@ static int ann_update(lb_t *b, double now, double s, double v, callout_t *out)
 static void ann_reset(ann_t *a)
 {
     memset(a, 0, sizeof *a);
-    a->rearm = -1;
+    a->rearm = a->wait_mid = -1;
 }
 
 /* ------------------------------------------------------------------ LineNavigator */
@@ -1095,7 +1173,8 @@ static void reset_line(lb_t *b)
     b->said = 0;
     b->changed_t = -1e9;
     b->has_gap = 0;
-    b->driven = 0.0;
+    b->driven = b->odo = 0.0;
+    b->nlost = 0;
     b->has_ut_mark = 0;
 }
 
@@ -1235,6 +1314,94 @@ static void no_line(lb_t *b, double now, const char *reason)       /* D7: once p
     }
 }
 
+/* D6: the car is clearly past the place (x, y) of the call m, not just standing there: on the line past the end of its corner,
+ * or straight on over it (h: the line's heading there) */
+static int passed(const lb_t *b, const gl_call *m, double x, double y, double h, double ahead)
+{
+    const double k = h * (3.14159265358979323846 / 180.0);
+    return ahead + (m->has_cor ? m->c1 - m->s : 0.0) <= -PAIR_SAME || (fabs(nav_angdiff(h, b->heading)) < 60
+                          && (b->last_x - x) * cos(k) + (b->last_y - y) * sin(k) > PAST_M);
+}
+
+/* D6: said calls (not the arrival) still ahead that the new line does not have are kept for the next lines */
+static void lose(lb_t *b, double now, const gl_route *rt, const ann_t *a, double s)
+{
+    int i, n = 0;
+    for (i = 0; i < b->nlost; i++)
+        if (now - b->lost[i].t <= LOST_S)
+            b->lost[n++] = b->lost[i];
+    b->nlost = n;
+    for (i = 0; i < rt->nms; i++) {
+        const gl_call *m = &rt->ms[i];
+        const uint8_t marks = a->done[i] & a->spoken[i];
+        lost_t *e;
+        if (b->map[i] >= 0 || m->kind == MK_ARRIVE || m->s - s < -PAIR_BEHIND || !marks)
+            continue;
+        if (b->nlost == LOST_N) {
+            memmove(b->lost, b->lost + 1, (LOST_N - 1) * sizeof *b->lost);
+            b->nlost--;
+        }
+        e = &b->lost[b->nlost++];
+        e->m = *m;
+        gl_at(rt, m->s, &e->x, &e->y);
+        e->ahead = m->s - s;
+        e->odo = b->odo;
+        e->t = now;
+        e->marks = marks;
+        e->h = gl_approach(rt, m);
+        e->has_early = a->has_early[i]; e->early_t = a->early_t[i]; e->early_ft = a->early_ft[i];
+        e->has_now = a->has_now[i]; e->now_t = a->now_t[i];
+    }
+}
+
+/* D6 for a call an earlier line had and the one before this did not: same class, side and place, and as far ahead as it would
+ * be by now. Newest first; each is used once. Once the car is past the place, only a call at that very place. */
+static void find_lost(lb_t *b, double now, const gl_route *rt, ann_t *a, double s, int nold)
+{
+    static uint8_t taken[GL_NM];
+    int i, k;
+    memset(taken, 0, sizeof taken);
+    for (i = 0; i < nold; i++)
+        if (b->map[i] >= 0)
+            taken[b->map[i]] = 1;
+    for (k = b->nlost - 1; k >= 0; k--) {
+        const lost_t *e = &b->lost[k];
+        const double da = e->ahead - (b->odo - e->odo);
+        double slack = py_max(PAIR_AHEAD, 0.2 * da), bd = 0;
+        int best = -1;
+        const int past = passed(b, &e->m, e->x, e->y, e->h, da);
+        if (e->has_now && now - e->now_t <= NOW_AGAIN)
+            slack = py_max(slack, NOW_SLACK);
+        if (da < -PAIR_BEHIND)
+            continue;
+        for (i = 0; i < rt->nms; i++) {
+            const gl_call *m = &rt->ms[i];
+            double x, y, d;
+            if (taken[i] || !gl_may_pair(&e->m, m) || fabs(m->s - s - da) > slack)
+                continue;
+            gl_at(rt, m->s, &x, &y);
+            d = py_hypot(e->x - x, e->y - y);
+            if (d <= (past ? PAIR_SAME : gl_pair_m(&e->m, m)) && (best < 0 || d < bd)) {
+                bd = d;
+                best = i;
+            }
+        }
+        if (best < 0)
+            continue;
+        taken[best] = 1;
+        a->done[best] |= e->marks;
+        a->spoken[best] |= e->marks;
+        if (e->has_early) {
+            a->has_early[best] = 1; a->early_t[best] = e->early_t; a->early_ft[best] = e->early_ft;
+        }
+        if (e->has_now) {
+            a->has_now[best] = 1; a->now_t[best] = e->now_t;
+        }
+        memmove(&b->lost[k], &b->lost[k + 1], (size_t)(b->nlost - k - 1) * sizeof *b->lost);
+        b->nlost--;
+    }
+}
+
 static void build(lb_t *b, double now, const lbt_gps *gps)
 {
     gl_route *old = b->have_route ? &b->rt[b->cur_rt] : NULL, *nw = &b->rt[1 - b->cur_rt];
@@ -1267,6 +1434,16 @@ static void build(lb_t *b, double now, const lbt_gps *gps)
         const ann_t *oa = b->ann[old_ann_i];
         s_old = b->s + b->driven;                           /* D6 */
         gl_pair(b->gl, old, s_old, nw, s_new, b->map);
+        for (i = 0; i < old->nms; i++) {                    /* a U-turn driven past: the next gap is a new instruction */
+            const gl_call *m = &old->ms[i];
+            double x, y, x2, y2;
+            if (b->map[i] < 0 || !(fabs(m->angle) >= 130))
+                continue;
+            gl_at(old, m->s, &x, &y);
+            gl_at(nw, nw->ms[b->map[i]].s, &x2, &y2);
+            if (passed(b, m, x, y, gl_approach(old, m), m->s - s_old) && py_hypot(x - x2, y - y2) > PAIR_SAME)
+                b->map[i] = -1;
+        }
         for (i = 0; i < old->nms; i++) {
             int to = b->map[i];
             if (to < 0)
@@ -1279,7 +1456,17 @@ static void build(lb_t *b, double now, const lbt_gps *gps)
                 a->early_t[to] = oa->early_t[i];
                 a->early_ft[to] = oa->early_ft[i];
             }
+            if (oa->has_now[i]) {
+                a->has_now[to] = 1;
+                a->now_t[to] = oa->now_t[i];
+            }
         }
+        if (oa->wait_mid >= 0 && b->map[oa->wait_mid] >= 0) {
+            a->wait_mid = b->map[oa->wait_mid];
+            a->wait_t = oa->wait_t;
+        }
+        lose(b, now, old, oa, s_old);
+        find_lost(b, now, nw, a, s_new, old->nms);
         note(b, now, "LINE CHANGED (line %d, %.0f ft, %d calls)", b->line_id, nw->r.length / FT, nw->nms);
     } else
         note(b, now, "LINE ADOPTED (line %d, %.0f ft, %d calls)", b->line_id, nw->r.length / FT, nw->nms);
@@ -1341,6 +1528,35 @@ static int held(lb_t *b, double now, double heading, double v, double off)    /*
     return 1;
 }
 
+static void there(lb_t *b, int kind)
+{
+    b->done = 1;
+    b->far_done = kind;
+    b->far_x = b->dest_x;
+    b->far_y = b->dest_y;
+    b->far_cx = b->pos_x;
+    b->far_cy = b->pos_y;
+    b->far_moved = 0;
+}
+
+/* SPEC-9 14: a business further from the road than E4 allows is named at the end of the game's line: once, and only by a car on the
+ * line and at its end, also in height (0 = the line has none) */
+static void far_arrival(lb_t *b, double now, double v, double off)
+{
+    const gl_route *rt = route(b);
+    const gl_pt *e = &rt->q[rt->nq - 1];
+    callout_t c;
+    if (!b->business || b->gap2d > FAR_MAX || off > OFF_M || py_hypot(b->pos_x - e->x, b->pos_y - e->y) > GAP2D_MAX
+        || (nav_isfinite(e->z) && e->z != 0.0 && fabs(b->pos_z - e->z) > FAR_DZ))
+        return;
+    there(b, 1);
+    memset(&c, 0, sizeof c);
+    st_arrived(b->business, b->on_icon, b->place >= 0 ? nav_places[b->place].text : NULL, &c.ph);
+    callout(&c, now, CALL_ARRIVED, call_at(b, nms(b) - 1)->id, py_max(rt->r.length - b->s, 0.0), py_max(v, 1.0), -1, 3);
+    note(b, now, "ARRIVED at the end of the line, %.0f ft from the business", b->gap2d / FT);
+    q_say(b, &c, now);
+}
+
 static void follow(lb_t *b, double now, double heading, double v, const lbt_gps *gps)
 {
     const gl_route *rt = route(b);
@@ -1368,7 +1584,37 @@ static void follow(lb_t *b, double now, double heading, double v, const lbt_gps 
         && !(b->gap2d > GAP2D_MAX && (c.call == CALL_APPROACH || c.call == CALL_ARRIVED)))   /* E4 */
         q_say(b, &c, now);
     if (ann(b)->arrived && b->gap2d <= GAP2D_MAX)
-        b->done = 1;
+        there(b, 2);
+    else if (ann(b)->arrived)
+        far_arrival(b, now, v, gps->off);
+}
+
+/* E3: a U-turn has one call only, so it is made at its place also while no line is read, as long as the car keeps to the line
+ * it had. */
+static void blind_uturn(lb_t *b, double now, double x, double y, double heading, double v)
+{
+    const gl_route *rt;
+    const gl_call *m;
+    callout_t c;
+    st_sent nsel;
+    double s, px, py;
+    int i, then_chosen = 0;
+    if (!b->have_route || !b->have_ann || b->nomatch || b->holding || !b->warm || !strncmp(b->why, "flag_", 5))
+        return;
+    rt = route(b);
+    s = b->s + b->driven;
+    v = py_max(v, 1.0);
+    i = next_index(b, s);
+    m = call_at(b, i);
+    if (m->kind != MK_UTURN)
+        return;
+    gl_at(rt, s, &px, &py);
+    if (py_hypot(px - x, py - y) > OFF_M
+        || fabs(nav_angdiff(gl_bearing_at(rt, py_max(0, s - 1), py_min(rt->r.length, s + 6)), heading)) > TOL_DEG)
+        return;
+    st_now(&b->g, m, then_of(b, i, v), &nsel, &then_chosen);
+    if (m->s - s <= now_dist(v, nsel.dur) + v * LEAD && ann_update(b, now, s, v, &c))
+        q_say(b, &c, now);
 }
 
 static double speed_of(lb_t *b, double now, double x, double y)
@@ -1425,6 +1671,7 @@ static void nav_tick_(lb_t *b, double now, double x, double y, double heading, i
         return;
     }
     b->driven += step;
+    b->odo += step;
     if (!b->has_good) {
         b->has_good = 1;
         b->good_t = now;
@@ -1433,6 +1680,7 @@ static void nav_tick_(lb_t *b, double now, double x, double y, double heading, i
         b->offn = 0;
         if (now - b->good_t > NOLINE_S)
             no_line(b, now, b->why[0] ? b->why : "no_reading");
+        blind_uturn(b, now, x, y, heading, v);
         return;
     }
     if (b->built != b->line_id)
@@ -1468,7 +1716,7 @@ static void dest_event(lb_t *b, int cleared, int moved, double x, double y, doub
             const gl_call *m = call_at(b, nms(b) - 1);
             callout_t c;
             memset(&c, 0, sizeof c);
-            st_arrived(b->place >= 0 ? nav_places[b->place].text : NULL, &c.ph);
+            st_arrived(b->business, b->on_icon, b->place >= 0 ? nav_places[b->place].text : NULL, &c.ph);
             callout(&c, t, CALL_ARRIVED, m->id, py_max(m->s - b->s, 0.0), py_max(b->speed, 1.0), -1, 3);
             q_say(b, &c, t);
         }
@@ -1481,16 +1729,29 @@ static void dest_event(lb_t *b, int cleared, int moved, double x, double y, doub
         b->finished = 1;
         reset_all(b);
     } else {
-        int place = nav_place_at(x, y);
+        int place = biz_place_at(&b->biz, x, y);
+        int blink = b->bare && t - b->bare_t <= BLINK_S;
+        /* a new trip, unless it is the arrival's own waypoint: after lb_reset, after a blink (the slot's destination jitters), or far
+         * from the business with the car still at the place (elsewhere the game clears the waypoint on arrival: the same one again is
+         * a new wish) */
+        if (moved || py_hypot(x - b->far_x, y - b->far_y) > (blink ? MOVE_M : SAME_M)
+            || (b->bare && !blink && (b->far_done == 2 || b->far_moved)))
+            b->far_done = 0;
+        if (!b->far_done)
+            b->far_said = 0;
         note(b, t, "DEST %s %.1f, %.1f", moved ? "MOVED" : "SET", x, y);
         b->gen++;
-        q_flush(b, t, moved ? "destination moved" : "destination set", 0);
+        q_flush(b, t, moved ? "destination moved" : "destination set", b->far_done);
         b->dest_x = x;
         b->dest_y = y;
         b->have_dest = 1;
         b->place = place;
+        b->business = biz_at(&b->biz, x, y, &b->on_icon);
+        if (b->business)
+            note(b, t, "DEST BUSINESS %s (%s)", b->business, b->on_icon ? "its icon" : "near");
         b->finished = 0;
         reset_all(b);
+        b->done = b->far_done != 0;
     }
 }
 
@@ -1499,7 +1760,8 @@ static void shift_dest(lb_t *b, double x, double y)
 {
     b->dest_x = x;
     b->dest_y = y;
-    b->place = nav_place_at(x, y);
+    b->place = biz_place_at(&b->biz, x, y);
+    b->business = biz_at(&b->biz, x, y, &b->on_icon);
     if (b->ntail) {
         b->tail_wx = x;
         b->tail_wy = y;
@@ -1535,7 +1797,12 @@ static void waypoint(lb_t *b, const lb_row *row, int slot, double sx, double sy)
         b->prev_x = x;
         b->prev_y = y;
         b->prev_bad = 0;
+        if (b->have_dest)
+            b->bare = 0;
     } else {
+        if (!b->bare)
+            b->bare_t = row->t;
+        b->bare = 1;
         if (b->prev_bad && b->have_dest)
             dest_event(b, 1, 0, 0, 0, row->t);
         b->has_prev_ok = 0;
@@ -1568,7 +1835,7 @@ static void catch_up(lb_t *b, double now)
     if (m->kind != MK_ARRIVE) {
         then_m = then_of(b, i, v);
         st_now(&b->g, m, then_m, &nsel, &then_chosen);
-        d_now = py_max(v * (nsel.dur + NOW_AUDIO + NOW_MARGIN), NOW_MIN);
+        d_now = now_dist(v, nsel.dur);
         if (nsel.n && d <= d_now + lead) {
             a->done[m->id] |= (uint8_t)ALL_CALLS;
             if (then_chosen)
@@ -1617,6 +1884,20 @@ static int tick(lb_t *b, const lb_row *row, int mode, lb_say *out, const feed_t 
     b->pos_y = row->y;
     b->has_pos = 1;
     b->in_vehicle = row->in_vehicle != 0;
+    b->pos_z = row->z;
+    if (py_hypot(row->x - b->far_cx, row->y - b->far_cy) > FAR_MOVED)
+        b->far_moved = 1;
+    /* the car must have moved too: a waypoint that is not where the game's line ended would make every tick here a new trip */
+    if (b->far_done && b->far_moved && py_hypot(row->x - b->far_x, row->y - b->far_y) > FAR_LEFT) {
+        b->far_done = b->far_said = 0;
+        if (b->have_dest && b->done) {
+            note(b, t, "LEFT the destination, guiding there again");
+            b->gen++;
+            b->have_last_say = 0;
+            reset_all(b);
+            b->offn = OFF_TICKS;        /* still off the line = off it from the first tick on: no arrival from across the country */
+        }
+    }
     waypoint(b, row, slot, sx, sy);
     if (!feed) {
         offer(b, t, rd && !rd->why ? rd : NULL);
@@ -1656,6 +1937,7 @@ static int tick(lb_t *b, const lb_row *row, int mode, lb_say *out, const feed_t 
         b->lines_written = b->new_line_id;
         write_line(b, t);
     }
+    b->quiet = b->far_done && b->far_said && (b->have_dest ? b->done : b->quiet && b->bare && t - b->bare_t < BLINK_S);
     b->say_out = NULL;
     return b->said_now;
 }
@@ -1710,7 +1992,14 @@ int lb_replay(lb_t *b, double now, lb_say *out)
     if (!b->have_last_say)
         return 0;
     recheck(b, &b->last, 0, &r);
+    if (b->last.c.call == CALL_ARRIVED && b->have_dest && !b->done)
+        r.ok = 0;                                           /* already on the way somewhere else */
     if (!r.ok) {
+        const callout_t *c = &b->last.c;
+        if ((c->call == CALL_PREPARE || c->call == CALL_EARLY) && b->have_ann && b->last.route_serial == b->route_serial) {
+            ann(b)->done[c->mid] &= (uint8_t)~WARNED;       /* nobody heard it */
+            ann(b)->spoken[c->mid] &= (uint8_t)~WARNED;
+        }
         b->have_last_say = 0;
         return 0;
     }
@@ -1727,7 +2016,19 @@ void lb_busy(lb_t *b, double until)
     b->end = until;
 }
 
-int lb_has_line(const lb_t *b) { return b->have_route && b->have_dest; }
+/* the game's lines are held while this is 1, so never when there is nothing to say: arrived (the waypoint may stay set), or no line.
+ * A call in the queue is something to say, also after the arrival or without a waypoint; but without a line for 10 s only while a
+ * menu keeps it, because then it may wait for good (off the line, heading away) */
+int lb_has_line(const lb_t *b)
+{
+    int fresh = lb_noline_s(b) <= NOLINE_FREE_S;
+    return (b->have_route && b->have_dest && !b->done && fresh) || (b->waiting && (fresh || b->mode == LB_PAUSED));
+}
+
+/* the arrival was said and its waypoint is still set (or gone for a moment only): nothing to say, but the game would go on guiding there */
+int lb_quiet(const lb_t *b) { return b->quiet; }
+
+int lbt_state(const lb_t *b) { return b->waiting | b->playing << 1 | (b->done || b->finished) << 2; }
 
 int lb_finished(const lb_t *b)
 {
@@ -1738,6 +2039,8 @@ double lb_noline_s(const lb_t *b)
 {
     return b->has_good && b->in_vehicle && b->have_dest && !b->done ? b->t - b->good_t : 0.0;
 }
+
+int lb_business(lb_t *b, const void *table, size_t len) { return biz_open(&b->biz, table, len); }
 
 void lb_reset(lb_t *b)
 {

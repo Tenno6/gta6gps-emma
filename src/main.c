@@ -4,6 +4,7 @@
 #include "emma.h"
 #include "embed.h"
 #include "mapgen.h"
+#include "bizgen.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -26,7 +27,9 @@
 #define STOP_CLIP_S   5.5               /* a stop lets the clip end, at most this long */
 #define NOLINE_VEH_S  10.0
 #define NOLINE_S      30.0
+#define QUIET_FOOT_S  60.0
 #define MAP_TRIES     3                 /* the game's road file cannot be read: a game that is just closing */
+#define BIZ_TRIES     3
 
 sess_t S;
 static jmp_buf J;
@@ -36,6 +39,7 @@ static volatile sig_atomic_t g_sig;
 static int ctl_fd = -1, ctl_client = -1, stopping;
 static lb_t *LB;
 static int told_waiting, told_ready;
+static int drop_test = -1;                                     /* radio_drop=test: how many destinations were counted, -1 = no test */
 
 /* ================================================================ errors and throwing wrappers */
 void die(int kind, const char *fmt, ...)
@@ -194,6 +198,51 @@ static void call_flush(void)
     after_n = 0;
     call_after[0] = 0;
 }
+/* ================================================================ settings.txt: radio_drop = 0, 6, 12, 18 or test (SPEC-10 4 and 5.2) */
+static void settings_read(void)
+{
+    static const char *const val[5] = { "0", "6", "12", "18", "test" };
+    char p[480], b[2048], *s, *e;
+    int db = 12, k, bad = 0, found = 0;
+    size_t n = 0;
+    FILE *f;
+    snprintf(p, sizeof p, "%s/settings.txt", plat_dir());
+    if ((f = fopen(p, "r"))) { n = fread(b, 1, sizeof b - 1, f); fclose(f); }
+    b[n] = 0;
+    for (s = b; s && *s; s = e) {                                /* the last radio_drop line counts */
+        char *v, *z;
+        if ((e = strpbrk(s, "\r\n"))) *e++ = 0;
+        s += strspn(s, " \t");
+        if (strncmp(s, "radio_drop", 10)) continue;
+        v = s + 10; v += strspn(v, " \t");
+        if (*v != '=') continue;
+        v++; v += strspn(v, " \t");
+        for (z = v + strlen(v); z > v && (z[-1] == ' ' || z[-1] == '\t'); z--) {}
+        *z = 0;
+        found = 1; bad = 0; drop_test = -1;
+        for (k = 0; k < 5 && strcmp(v, val[k]); k++) {}
+        if (k < 4) db = 6 * k; else { db = 12; if (k == 4) drop_test = 0; else bad = 1; }
+    }
+    voice_radio_drop(db);
+    logf_("radio drop while Emma speaks: %d dB (%s)%s", db, !found ? "default" : bad ? "settings.txt: not 0, 6, 12, 18 or test" : "settings.txt",
+          drop_test == 0 ? ", test: another one at each new destination" : "");
+}
+/* radio_drop=test: 12, 18, 6 dB, .. a new destination = more than 160 feet from the last one that counted */
+static void drop_test_dest(const char *line)
+{
+    static const int db[3] = { 12, 18, 6 };
+    static double lx, ly;
+    static char msg[48];
+    double x, y;
+    const char *s = strstr(line, " DEST ");
+    if (drop_test < 0 || !s || (sscanf(s, " DEST SET %lf, %lf", &x, &y) != 2 && sscanf(s, " DEST MOVED %lf, %lf", &x, &y) != 2)) return;
+    if (drop_test && hypot(x - lx, y - ly) <= 50.0) return;      /* the same one: Emma started over, or the waypoint blinked */
+    lx = x; ly = y;
+    voice_radio_drop(db[drop_test % 3]);
+    snprintf(msg, sizeof msg, "Radio drop: %d dB", db[drop_test % 3]);
+    drop_test++;
+    popup(msg);
+}
 static void brain_log(void *u, const char *file, const char *line)
 {
     size_t n = strlen(line);
@@ -211,7 +260,10 @@ static void brain_log(void *u, const char *file, const char *line)
         } else { call_flush(); log_line(LF_CALLS, line); }
     } else if (!strcmp(file, "lines")) log_line(LF_LINES, line);
     else if (!strcmp(file, "ticks")) log_line(LF_TICKS, line);
-    else logf_("brain: %.*s", (int)(n && line[n - 1] == '\n' ? n - 1 : n), line);
+    else {
+        logf_("brain: %.*s", (int)(n && line[n - 1] == '\n' ? n - 1 : n), line);
+        drop_test_dest(line);
+    }
 }
 void on_said(uint32_t seq, double t) { (void)seq; if (!fate.said) { fate.said = 1; fate.said_t = t; } }
 void on_served(uint32_t seq, int served, int cut)
@@ -357,7 +409,7 @@ static void log_tick_row(const lb_row *w, const lb_reading *r, int mode)
     log_line(LF_TICKS, b);
 }
 
-static double busy_until;
+static double busy_until, foot_t;              /* foot_t: on foot since, -1 = in a vehicle */
 static void brain_busy(double until) { busy_until = until; lb_busy(LB, until - S.t0); }
 
 static void brain_tick(double now)
@@ -370,6 +422,7 @@ static void brain_tick(double now)
     int mode, r;
     const char *skip = rd_ped(t, r3(plat_wall()), &row);
     if (skip) rd_no_ped(&rd); else rd_line(t, &rd);
+    if (row.ped_ok) foot_t = row.in_vehicle ? -1 : foot_t < 0 ? now : foot_t;
     mode = voice_mode(now);
     if (mode == LB_CLAIMED && !row.ped_ok) mode = LB_PAUSED;    /* the brain skips such a tick: keep the claimed one for later */
     if (voice_playing(now, &end) && end > busy_until + 0.05) brain_busy(end);
@@ -383,6 +436,9 @@ static void brain_tick(double now)
     if (mode != LB_SPEAK && mode != LB_CLAIMED) { logf_("brain: say %u in mode %d ignored", say.seq, mode); on_served(say.seq, 0, 1); return; }
     if (voice_say(now, &say, 0) && voice_playing(plat_now(), &end)) brain_busy(end);
 }
+
+/* the game's lines are Emma's: she has something to say, or has said the arrival and its waypoint is still set (SPEC-9 16) */
+static int want_hold(void) { return lb_has_line(LB) || lb_quiet(LB); }
 
 /* ================================================================ one game session */
 static int run_game(const char **fail)
@@ -401,17 +457,17 @@ static int run_game(const char **fail)
         if (wait_s(5)) return NEXT_STOP;
     }
     if (k == ARM_REFUSED) { logf_("arm refused: %s", why); *fail = "Emma: restart the game first"; return NEXT_EXIT; }
-    busy_until = 0;
+    busy_until = 0; foot_t = -1;
     for (;;) {
         double end;
         int line;
         now = plat_now();
         log_tick(now);
         if (!stop_t && poll_stop()) stop_t = now;
-        line = lb_has_line(LB);
+        line = want_hold();
         voice_poll(now, line, stop_t != 0);
         if (voice_halt()) return NEXT_EXIT;
-        if (stop_t && (voice_stalled() || !voice_playing(now, NULL) || now - stop_t > STOP_CLIP_S)) return NEXT_STOP;
+        if (stop_t && (voice_stalled() || !(voice_playing(now, NULL) || voice_ducking()) || now - stop_t > STOP_CLIP_S)) return NEXT_STOP;
         if (voice_stalled()) { next = 0; plat_sleep(voice_sleep()); continue; }
         if (!stop_t) {
             if (voice_wants_replay()) {
@@ -422,17 +478,29 @@ static int run_game(const char **fail)
             if (now >= next) {
                 next = next + TICK_S > now ? next + TICK_S : now + TICK_S;
                 brain_tick(now);
-                line = lb_has_line(LB);
-                if (line) noline = -1; else if (noline < 0) noline = now;
+                line = want_hold();
+                if (line || voice_mode(now) == LB_PAUSED) noline = -1; else if (noline < 0) noline = now;
             }
             if (voice_holding() && !voice_playing(now, NULL)) {
-                if (lb_finished(LB)) voice_release(now, "destination reached or cleared");
+                if (lb_quiet(LB)) {                                /* the line stays held; not for good when the player walks away. The next one is held again */
+                    if (foot_t >= 0 && now - foot_t > QUIET_FOOT_S) voice_release(now, "on foot after the arrival");
+                } else if (lb_finished(LB)) voice_release(now, "destination reached or cleared");
                 else if (lb_noline_s(LB) > NOLINE_VEH_S) voice_release(now, "no line for 10 s");
                 else if (noline >= 0 && now - noline > NOLINE_S) voice_release(now, "no line for 30 s");
             }
         }
         plat_sleep(voice_sleep());
     }
+}
+
+/* after a trip on the pause word alone: a full restore, then the same as loading Emma again. At most 3 in 10 minutes */
+static int may_restart(double now)
+{
+    static double at[3];
+    static int n;
+    if (n >= 3 && now - at[n % 3] < 600) return 0;
+    at[n++ % 3] = now;
+    return 1;
 }
 
 /* returns NEXT_*; *okp = 0 when the game could not be restored */
@@ -454,6 +522,12 @@ static int session(int *okp)
             if ((!*okp || voice_halt()) && next != NEXT_STOP && game_gone() == 1) {   /* a closing game can first look like a bad trip */
                 logf_("the game is gone: nothing to restore");
                 *okp = 1;
+                dbg_close(&S.c);
+                return NEXT_WAIT;
+            }
+            if (*okp && next == NEXT_EXIT && !stopping && voice_halt_soft() && may_restart(plat_now())) {
+                logf_("restored cleanly after a change of the pause word alone: starting over");
+                popup("Emma is starting over");
                 dbg_close(&S.c);
                 return NEXT_WAIT;
             }
@@ -503,17 +577,66 @@ static int brain_start(void *graph, size_t glen)                /* 1 ok; the bra
     return LB != NULL;
 }
 
-static void *map_load(size_t *glen)                             /* navgraph.bin, NULL = missing or not the right one */
+static void *data_load(const char *name, const char *sha, size_t *len)    /* NULL = missing or not the right one */
 {
     char p[480], hex[65];
     void *g;
-    snprintf(p, sizeof p, "%s/navgraph.bin", plat_dir());
-    if (!(g = read_file(p, glen))) { logf_("no map yet: cannot read %s", p); return NULL; }
-    sha256(g, *glen, hex);
-    if (!strcmp(hex, GRAPH_SHA)) return g;
-    logf_("navgraph.bin sha256 %s, expected %s: it will be built again", hex, GRAPH_SHA);
+    snprintf(p, sizeof p, "%s/%s", plat_dir(), name);
+    if (!(g = read_file(p, len))) { logf_("no %s yet: cannot read %s", name, p); return NULL; }
+    sha256(g, *len, hex);
+    if (!strcmp(hex, sha)) return g;
+    logf_("%s sha256 %s, expected %s: it will be built again", name, hex, sha);
     free(g);
     return NULL;
+}
+/* over a temporary file, read back before the rename; 0 = saved */
+static int data_save(const char *name, const void *g, size_t n, char *why, size_t cap)
+{
+    char tmp[480], p[480];
+    void *back;
+    size_t bn = 0;
+    int same;
+    snprintf(p, sizeof p, "%s/%s", plat_dir(), name);
+    snprintf(tmp, sizeof tmp, "%s/%s.tmp", plat_dir(), name);
+    if (mapgen_write(tmp, g, n, why, cap)) return -1;
+    back = read_file(tmp, &bn);
+    same = back && bn == n && !memcmp(back, g, n);
+    free(back);
+    if (!same) snprintf(why, cap, "%s: read-back mismatch", tmp);
+    else if (rename(tmp, p)) snprintf(why, cap, "rename to %s: %s", p, strerror(errno));
+    else return 0;
+    unlink(tmp);
+    return -1;
+}
+
+/* SPEC-9 14: which business and which place of the map is where, for the arrival line. Never needed: without it Emma says the general line. */
+static int biz_ready;
+static void biz_use(void *d, size_t n)                          /* the brain keeps d */
+{
+    if (lb_business(LB, d, n)) { logf_("businesses: the brain does not take the table"); free(d); return; }
+    biz_ready = 1;
+    logf_("businesses: ready");
+}
+static int biz_build(void)                                      /* the game runs, nothing in it has been touched. NEXT_STOP or NEXT_WAIT = go on */
+{
+    static int tries;
+    char hex[65], why[600];
+    void *d;
+    size_t n;
+    mapgen_t info;
+    double t0 = plat_now();
+    int r;
+    if (tries++ >= BIZ_TRIES) return NEXT_WAIT;
+    r = bizgen_build(plat_gamedir(), poll_stop, &d, &n, &info);
+    if (r == MG_STOP) return NEXT_STOP;
+    if (r) { logf_("businesses: %s; arrivals without names", info.why); return NEXT_WAIT; }
+    sha256(d, n, hex);
+    logf_("businesses: %u, %u icons, %u of them matched, %u outlines, from %zu bytes in %.2f s, %zu bytes of memory, sha256 %s", info.nodes, info.links, info.names, info.places,
+          info.bytes_read, plat_now() - t0, info.peak, hex);
+    if (strcmp(hex, BIZ_SHA)) { logf_("businesses: expected %s; arrivals without names", BIZ_SHA); free(d); return NEXT_WAIT; }
+    if (data_save("businesses.bin", d, n, why, sizeof why)) logf_("businesses: not saved: %s", why);
+    biz_use(d, n);
+    return NEXT_WAIT;
 }
 
 /* SPEC-9 10: the game runs, nothing in it has been touched yet. Builds and saves the map from the game's files, starts the brain.
@@ -521,12 +644,12 @@ static void *map_load(size_t *glen)                             /* navgraph.bin,
 static int map_build(void)
 {
     static int tries;
-    char tmp[480], p[480], hex[65], why[600];
-    void *g, *back;
-    size_t n, bn = 0;
+    char hex[65], why[600];
+    void *g;
+    size_t n;
     mapgen_t info;
     double t0 = plat_now();
-    int same, r = mapgen_build(plat_gamedir(), poll_stop, &g, &n, &info);
+    int r = mapgen_build(plat_gamedir(), poll_stop, &g, &n, &info);
     if (r == MG_STOP) return NEXT_STOP;
     if (r == MG_IO && ++tries < MAP_TRIES) {
         logf_("map: %s, trying again", info.why);
@@ -543,18 +666,7 @@ static int map_build(void)
         popup(r == MG_IO ? "Emma stopped: the game's map files could not be read" : "Emma stopped: the map could not be built from this game version");
         return NEXT_EXIT;
     }
-    snprintf(p, sizeof p, "%s/navgraph.bin", plat_dir());
-    snprintf(tmp, sizeof tmp, "%s/navgraph.bin.tmp", plat_dir());
-    r = mapgen_write(tmp, g, n, why, sizeof why);
-    if (!r) {
-        back = read_file(tmp, &bn);
-        same = back && bn == n && !memcmp(back, g, n);
-        free(back);
-        if (!same) { r = -1; snprintf(why, sizeof why, "%s: read-back mismatch", tmp); }
-        else if (rename(tmp, p)) { r = -1; snprintf(why, sizeof why, "rename to %s: %s", p, strerror(errno)); }
-    }
-    if (r) {
-        unlink(tmp);
+    if (data_save("navgraph.bin", g, n, why, sizeof why)) {
         free(g);
         logf_("map: %s", why);
         popup("Emma stopped: the map file could not be saved");
@@ -568,8 +680,8 @@ int main(void)
 {
     struct sigaction sa;
     char p[480];
-    void *graph;
-    size_t glen;
+    void *graph, *biz;
+    size_t glen, blen;
     int k, ok = 1, next;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_signal;
@@ -593,9 +705,15 @@ int main(void)
     if (k < 0) { popup("Emma stopped: control port not available"); return 2; }
     stop_file(p, sizeof p);
     unlink(p);
+    settings_read();
     snprintf(p, sizeof p, "%s/emma.pack", plat_dir());
-    if (pack_open(p, PACK_INDEX_SHA)) { popup("Emma stopped: sound pack missing or wrong"); log_close(); return 2; }
-    if ((graph = map_load(&glen))) {
+    if (pack_open(p, PACK_INDEX_SHA)) {
+        popup(access(p, F_OK) ? "Emma stopped: emma.pack is missing"
+                               : "Emma stopped: emma.pack is damaged or from another version, use the one that came with this version");
+        log_close();
+        return 2;
+    }
+    if ((graph = data_load("navgraph.bin", GRAPH_SHA, &glen))) {
         if (!brain_start(graph, glen)) { log_close(); return 2; }
     } else {
         popup("Emma: open GTA VI so she can build the map");
@@ -606,6 +724,10 @@ int main(void)
         if (next == NEXT_WAIT && !LB) {
             next = map_build();
             if (next == NEXT_WAIT && !LB) continue;
+        }
+        if (next == NEXT_WAIT && !biz_ready) {
+            if ((biz = data_load("businesses.bin", BIZ_SHA, &blen))) biz_use(biz, blen);
+            else next = biz_build();
         }
         if (next == NEXT_WAIT) {
             next = session(&ok);

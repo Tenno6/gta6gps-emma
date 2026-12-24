@@ -203,12 +203,22 @@ static int inside(uint64_t a, size_t n, uint64_t base, uint64_t size)
     return base && a >= base && a - base < size && n <= size - (a - base);
 }
 
+/* one plan of the radio drop: the same limits as in the cave (stage10.S). Written so that a NaN is refused */
+static int plan_good(const uint8_t *d)
+{
+    uint32_t down = r32(d + 4), up = r32(d + 12), len = r32(d + 8) - r32(d);
+    float from = rf(d + 16), fl = rf(d + 20);
+    return down >= 1 && down <= PLAN_FADE && up >= 1 && up <= PLAN_FADE && len >= down && len <= PLAN_MAX && from >= PLAN_GMIN && from <= 1.0f
+           && fl >= PLAN_GMIN && fl <= 1.0f && !r64(d + 24);
+}
+
 /* NULL = allowed. While a non-zero ver may be in the game only the writes of the hold protocol pass. */
 static const char *gate_check(uint64_t a, const uint8_t *d, size_t n)
 {
     static const struct { uint32_t off, len; } ok[] = {          /* the state words the host owns (SPEC-7d) */
         { 0x90, 4 }, { 0x98, 4 }, { 0x2200, 4 }, { 0x2204, 8 }, { 0x2210, 8 }, { 0x221C, 4 }, { 0x2220, 4 },
         { 0x2224, 4 }, { 0x2240, 8 }, { 0x2290, 4 }, { 0x460C, 4 } };
+    uint64_t o;
     size_t i;
     if (n == 0 || a + n < a) return "bad length";
     if ((a & 0xFF) == 0xFF) return "low byte 0xFF";              /* the server's preserve-and-shift quirk */
@@ -232,6 +242,19 @@ static const char *gate_check(uint64_t a, const uint8_t *d, size_t n)
     if (inside(a, n, gate.code, CODE_SZ)) return gate.live ? "code arena while live" : NULL;
     if (inside(a, n, gate.state, TAB_SZ)) {
         if (!gate.live) return NULL;
+        o = a - gate.state;
+        if (n == 8 && (o == H_RESWP || o == H_RESBUF)) {         /* stage 7e: zero at any time, else exactly the pair voice.c opened */
+            uint64_t v = r64(d);
+            return !v || v == (o == H_RESWP ? gate.res_wp : gate.res_buf) ? NULL : "resume word value";
+        }
+        if (n == PLAN_LEN && (o == H_PLAN || o == H_PLAN + PLAN_LEN)) {      /* stage 10: a valid plan, never into the copy in use */
+            if (gate.duck && (gate.duck & 1) == (o != H_PLAN)) return "plan copy in use";
+            return plan_good(d) ? NULL : "plan value";
+        }
+        if (n == 4 && o == H_DUCK) {                             /* off at any time, else a copy that was just written */
+            uint32_t v = r32(d);
+            return !v || gate.plan_ok[v & 1] ? NULL : "duck_seq value";
+        }
         for (i = 0; i < sizeof ok / sizeof ok[0]; i++)
             if (a - gate.state == ok[i].off && n == ok[i].len) return NULL;
         return "state offset while live";
@@ -254,10 +277,16 @@ int dbg_write(dbg_t *c, int pid, uint64_t addr, const void *data, size_t len)
         return -1;                             /* nothing was sent: the connection itself is still good */
     }
     if (is_ver && r32(data)) gate.live = 1;    /* before it is sent */
+    if (gate.state && addr >= gate.state && addr < gate.state + TAB_SZ) {     /* the radio drop, before it is sent as well */
+        uint64_t o = addr - gate.state;
+        if (len == 4 && o == H_DUCK) { gate.duck = r32(data); gate.plan_ok[0] = gate.plan_ok[1] = 0; }
+    }
     memcpy(b, &p, 4); memcpy(b + 4, &addr, 8); memcpy(b + 12, &n, 4);
     if (req(c, CMD_PROC_WRITE, b, 16) || status(c, "write ack", addr, len) || tx(c, data, len)
         || status(c, "write final", addr, len)) return -1;
     gate.writes++;
+    if (len == PLAN_LEN && gate.state && (addr == gate.state + H_PLAN || addr == gate.state + H_PLAN + PLAN_LEN))
+        gate.plan_ok[addr != gate.state + H_PLAN] = 1;           /* acknowledged by the server */
     if (is_ver && !r32(data)) gate.live = 0;
     return 0;
 }

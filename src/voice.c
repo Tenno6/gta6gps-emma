@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 Tenno6 */
 /* voice.c -- stage7d_probe.py (973b0143) in C: arenas, arming, the hold loop, say, mute rules, re-arm, restore.
+ * The cave is stage 10: 7d + a held line may be claimed again in its middle (7e, SPEC-9 section 13) + the radio drop while Emma
+ * speaks (../stage10/SPEC-10-duck.md).
  * Differences from the probe: SPEC-9 section 5 (whole-drive hold). Every write goes through dbg_write (range gate). */
 #include "emma.h"
 #define EMBED_BYTES
@@ -17,6 +19,10 @@
 #define HB_FRESH      5.0
 #define ABANDON_S     2.0
 #define ABANDON_TICKS 300u               /* 2 s x 187.5 x 0.8 */
+#define VIRT_TICKS    8u                 /* the held player is virtual and was not called for this many mixer ticks (43 ms) */
+#define GATE_TICKS    2u                 /* after the early abandon: every cave call of before is over */
+#define RESUME_S      10.0               /* the resume words are cleared after this long */
+#define CLEAN_START   0x800u             /* the cave's limit for a claim at the start of a line, in samples */
 #define SAY_MARGIN    0.25
 #define MAX_RESAYS    2
 #define RESAY_TAIL    12000u
@@ -35,6 +41,8 @@
 #define RATE_OFF      0xB4
 #define RATE_MAX      4.0f
 #define PAUSE_OFF     0x38
+#define PAUSE_HALF_S  2.0                /* +0x38 byte 0 at 1 or 2 without a break for this long: not a pause on its way any more */
+#define RESUME_LEFT   0x2000u            /* the cave's margin for a claim in the middle (stage10.S n4r-margin), for the log only */
 #define DEC_MAX_ADVANCE (2u * 3840u)
 #define MUTE_RECYCLE_GRACE_S 0.3
 #define RECYCLE_GRACE_S 1.0
@@ -50,6 +58,12 @@
 #define O_BUFLO       0x80u
 #define O_BUFHI       0x88u
 #define O_LIM         0x90u
+/* the radio drop, SPEC-10 4. 1 mixer tick = 256 samples = 5.33 ms */
+#define DUCK_LEAD     (19u * 256u)       /* silence in front of a clip while the radio goes down: 101 ms */
+#define DUCK_DOWN     19u                /* 101 ms */
+#define DUCK_STAY     131u               /* 0.7 s after the last sample */
+#define DUCK_UP       94u                /* 0.5 s */
+#define DUCK_SOON     2u                 /* a plan starts this many ticks after it is made: it is in the game by then */
 enum { H_STATE = 0x2200, H_RBY = 0x2204, H_RFIELD = 0x2208, H_WP = 0x2210, H_MAX = 0x221C, H_REL = 0x2220, H_SEQ = 0x2224,
        H_SEEN = 0x222C, H_POS = 0x2230, H_CALLS = 0x2238, H_BLOCKS = 0x223C, H_MDONE = 0x2240, H_MBLK = 0x2244,
        H_REFUSED = 0x2254, I_OBJ = 0x2260, I_40 = 0x2284, I_SLOT = 0x2288, I_IDC = 0x228C, HB_SEQ = 0x2290 };
@@ -75,7 +89,8 @@ static clip_t *clips;
 static int nclips, pack_fd = -1;
 static int16_t pcm16[CLIP_MAX];
 static float   blob[CLIP_MAX + PAD];
-static uint32_t blob_frames;
+static uint32_t blob_frames, blob_lead;
+static int drop_db;                      /* the setting radio_drop, 0 = off: no lead, no write, as before stage 10 */
 
 int pack_open(const char *path, const char *index_sha)
 {
@@ -125,12 +140,24 @@ static const clip_t *clip_find(const char *id)
     return NULL;
 }
 
-/* the clips of one say joined with 60 ms of silence, as float, with PAD zero frames behind: 0 = blob is ready */
+/* the clips of one say joined with 60 ms of silence, as float, with PAD zero frames behind: 0 = blob is ready.
+ * With the radio drop on, DUCK_LEAD zero frames come first (fewer if the clips would not fit otherwise) */
 static int clip_join(const lb_say *s)
 {
     uint32_t n = 0, i;
     int k;
     if (s->nclip < 1 || s->nclip > 3) { logf_("say %u: %d clips", s->seq, s->nclip); return -1; }
+    blob_lead = 0;
+    if (drop_db) {
+        for (k = 0; k < s->nclip; k++) {
+            const clip_t *c = s->clip[k] ? clip_find(s->clip[k]) : NULL;
+            if (c) blob_lead += c->frames + (k ? 2880 : 0);        /* a missing clip is reported below */
+        }
+        blob_lead = blob_lead + DUCK_LEAD <= CLIP_MAX ? DUCK_LEAD : blob_lead < CLIP_MAX ? CLIP_MAX - blob_lead : 0;
+        if (blob_lead != DUCK_LEAD) logf_("say %u: a long call, only %u samples of lead", s->seq, blob_lead);
+        memset(blob, 0, blob_lead * sizeof(float));
+        n = blob_lead;
+    }
     for (k = 0; k < s->nclip; k++) {
         const clip_t *c = s->clip[k] ? clip_find(s->clip[k]) : NULL;
         uint32_t gap = k ? 2880 : 0;
@@ -159,7 +186,7 @@ static int clip_join(const lb_say *s)
 /* ================================================================ session state */
 typedef struct {
     int active, done;                    /* a say was written; it ended (served / lost / cut) */
-    uint32_t say, seq, ln;               /* the brain's seq, our say_seq, frames */
+    uint32_t say, seq, ln, lead;         /* the brain's seq, our say_seq, frames, the silent ones of them in front */
     int slot, taken, cut, have_cut, menu_late, saw_lt, ge, ge_nolt, ready;
     uint32_t cut_pos, pos;
     double t_write, t_taken, unp;
@@ -167,14 +194,19 @@ typedef struct {
 
 typedef struct {
     int on, n, seen_state, setup_done, have_p, have_d, rel_sent, tripwire, recycle, bad_trip, reclassified, abandoned, complete;
-    int paused, prestaged, told, says, resays, taken_n, abandon_state;
+    int paused, half_logged, prestaged, told, says, resays, taken_n, abandon_state;
     uint32_t row, last38, rby, rfield, abandon_ticks;
     const char *rel_reason;
     uint64_t wp, obj;
     uint8_t snap_p[PLAYER_LEN], snap_d[DEC_LEN];
+    double half_s;                       /* how long the pause byte has been 1 or 2 without a break */
     double t_claim, last_it, unpause_t, th_unp, rel_write_t, released_at, say_first_t;
     int have_dec_trip; double dec_trip_t;
+    int pause_trip;                      /* the trip was a change of +0x38 (the pause word) and of nothing else */
+    int p38_logged; uint32_t p38;        /* its values after the release, for the log */
     int have_calls; uint32_t calls, calls_tick; int calls_tick_ok; double calls_t;
+    int virt, early; uint32_t virt_tk, virt_calls, gate_tk;   /* 7e: virtual since this tick; abandoned early at gate_tk */
+    uint32_t pos0;                       /* the line's position at the claim, in samples */
     unsigned long diffs;
     float last_rate;
     /* muting */
@@ -197,9 +229,18 @@ static struct {
     int stalled;
     uint32_t claimed_n[128], unc_n[128];
     int have_cnt; uint32_t rej_prev[10];
-    int staged; uint32_t staged_say, staged_ln; int staged_slot, staged_replay; char staged_text[256];
+    int staged; uint32_t staged_say, staged_ln, staged_lead; int staged_slot, staged_replay; char staged_text[256];
     int want_replay, nreplay;
     char halt[200];
+    int soft;                            /* the halt may be followed by a full restore and a new start */
+    uint64_t res_wp, res_buf; double res_t;   /* the resume words we wrote last and have not seen cleared (0 = zero in the game) */
+    uint32_t res_ref, res_row;           /* the cave's refusals when they were written, and the row they are for */
+    int res_told;                        /* a refusal since then is in the log */
+    uint32_t dseq;                       /* duck_seq as we wrote it last, 0 = off */
+    uint32_t dn;                         /* the last one used: the next is dn + 1, so the two plan copies take turns */
+    uint8_t plan[2][PLAN_LEN];           /* what we wrote into the two copies */
+    int plan_fly;                        /* 1 + the copy being written: unknown content if the write fails */
+    uint32_t dcnt[256];                  /* the cave's radio counters at the last log line */
 } V;
 static hold_t C;                         /* the hold in progress (C.on) */
 static pass_t P;                         /* the last say of the hold in progress */
@@ -216,7 +257,12 @@ int voice_touched(void) { return V.touched; }
 int voice_holding(void) { return C.on; }
 int voice_stalled(void) { return V.stalled; }
 const char *voice_halt(void) { return V.halt[0] ? V.halt : NULL; }
-int voice_wants_replay(void) { return V.want_replay; }
+int voice_halt_soft(void) { return V.halt[0] && V.soft; }
+/* not before the menu has been closed for SAY_MARGIN: a replay in it would be cut again and use up MAX_RESAYS */
+int voice_wants_replay(void)
+{
+    return V.want_replay && !(C.on && (C.paused || (C.unpause_t != 0 && plat_now() < C.unpause_t + SAY_MARGIN)));
+}
 void voice_no_replay(void) { V.want_replay = 0; logf_("the cut call is no longer valid: not said again"); }
 void voice_told_claimed(void) { C.told = 1; }
 
@@ -230,6 +276,9 @@ void voice_reset(void)
     fly_len = 0; fly_lim = -1;
     gate.code = gate.state = gate.ring = 0;
     gate.live = 0;
+    gate.res_wp = gate.res_buf = 0;
+    gate.duck = 0;
+    gate.plan_ok[0] = gate.plan_ok[1] = 0;
 }
 
 static double rel(double now) { return now - S.t0; }
@@ -425,7 +474,7 @@ int voice_arm(char *why, size_t n)
     /* the caves, the state and the row table: only with the original vtable slot and ver == 0 */
     if (xr64(VT) != GENF) die(X_FATAL, "the vtable slot changed under us");
     if (xr32(CENS + 0x10)) die(X_FATAL, "ver is not 0 before the state is written");
-    wverify(V.code + CAVE_OFF, CAVE7, sizeof CAVE7, "stage 7d cave");
+    wverify(V.code + CAVE_OFF, CAVE7, sizeof CAVE7, "stage 10 cave");
     wverify(V.state, zero64k, TAB_SZ, "state zero");
     wverify(V.state + TAB_OFF, ROWS, sizeof ROWS, "row table");
     V.lims[0] = V.lims[1] = 0;
@@ -442,7 +491,7 @@ int voice_arm(char *why, size_t n)
     V.armed = 1;                                                   /* set first: the restore must run even if this write fails */
     x = V.code + CAVE_OFF;
     wverify(VT, &x, 8, "vtable");
-    logf_("arm: vtable -> stage 7d cave %#llx", ULL(x));
+    logf_("arm: vtable -> stage 10 cave %#llx", ULL(x));
     plat_sleep(1.0);
     if (xr32(V.state)) die(X_FATAL, "the cave counted with the gate off");
     xmaps();
@@ -456,6 +505,21 @@ int voice_arm(char *why, size_t n)
 }
 
 /* ================================================================ hold loop helpers */
+/* +0x38 byte 0 of the held player (console, drives 1 and 2): a menu opens 0 -> 1 -> 3 and closes 3 -> 2 -> 0, two bits set and cleared one
+ * after the other. 3 = paused. 1 and 2 = a pause on its way, seen for less than 0.1 s: paused as well, so that no clip starts in it. If one
+ * of them stays for PAUSE_HALF_S it is something else: then it counts as not paused, so nothing waits for its end. dt = since the last poll. */
+static int pause_now(uint32_t byte0, double dt)
+{
+    if (byte0 != 1 && byte0 != 2) { C.half_s = 0; C.half_logged = 0; return byte0 == 3; }
+    if (C.half_s < PAUSE_HALF_S) { C.half_s += dt > 0 ? dt : 0; return 1; }
+    if (!C.half_logged) { C.half_logged = 1; logf_("hold #%d: pause byte %u for %.0f s: not a menu on its way, taken as not paused", C.n, byte0, PAUSE_HALF_S); }
+    return 0;
+}
+static const char *pause_text(uint32_t byte0)
+{
+    static const char *const t[4] = { "menu closed", "menu opening", "menu closing", "menu open" };
+    return byte0 < 4 ? t[byte0] : "?";
+}
 static void heartbeat(double now)
 {
     V.hb_n++;
@@ -511,6 +575,112 @@ static const char *offs_text(const diffs_t *d)
     s[0] = 0;
     for (i = 0; i < d->n && i < 6; i++) n += (size_t)snprintf(s + n, sizeof s - n, "%s+%#x", i ? ", " : "", d->off[i]);
     return s;
+}
+
+/* ---------------------------------------------------------------- the radio drop (SPEC-10-duck.md 3.2, 3.3)
+ * A plan is a gain as a function of the mixer tick. It is written into the copy that is not in use, read back, and named by
+ * duck_seq. It ends by itself: whatever happens to Emma after that, the radio is back at t1 + up. */
+#define D_ON() (V.dseq != 0)
+static const uint8_t *cur_plan(void) { return V.plan[V.dseq & 1]; }
+static uint32_t plan_end(void) { return r32(cur_plan() + 8) + r32(cur_plan() + 12); }
+
+/* the gain of the plan in use at the beginning of a tick, as the cave calculates it */
+static float duck_gain(uint32_t tk)
+{
+    const uint8_t *p = cur_plan();
+    int32_t e = (int32_t)(tk - r32(p));
+    uint32_t down = r32(p + 4), len = r32(p + 8) - r32(p), up = r32(p + 12);
+    float from = rf(p + 16), fl = rf(p + 20);
+    if (!D_ON() || e < -(int32_t)PLAN_FADE || e >= (int32_t)(len + up)) return 1.0f;
+    if (e < 0) return from;
+    if ((uint32_t)e < down) return from + (fl - from) * (float)e / (float)down;
+    if ((uint32_t)e < len) return fl;
+    return fl + (1.0f - fl) * (float)((uint32_t)e - len) / (float)up;
+}
+static int duck_tick(uint32_t *tk)
+{
+    uint64_t g = xr64(AUDG_H);
+    if (g) *tk = xr32(g + 0x1548);
+    return g != 0;
+}
+/* a write that may be refused by the guard: then Emma speaks without the drop. Everything else as wverify. 0 = written */
+static int duck_write(uint32_t off, const void *d, size_t n, const char *what)
+{
+    uint8_t b[PLAN_LEN];
+    unsigned ref = gate.refused;
+    if (dbg_write(&S.c, S.pid, V.state + off, d, n)) {
+        if (gate.refused == ref) die(X_CONN, "%s", S.c.err);
+        logf_("radio drop: %s", gate.last);
+        return -1;
+    }
+    xread(V.state + off, b, n);
+    if (memcmp(b, d, n)) die(X_FATAL, "%s: read-back mismatch", what);
+    return 0;
+}
+static int duck_plan(uint32_t t0, uint32_t down, uint32_t t1, uint32_t up, float from, float fl)       /* 0 = in the game */
+{
+    uint8_t p[PLAN_LEN];
+    uint32_t seq = V.dn + 1 ? V.dn + 1 : 2, k = seq & 1, old = V.dseq;
+    if (from < PLAN_GMIN) from = PLAN_GMIN;
+    if (from > 1.0f) from = 1.0f;
+    memset(p, 0, sizeof p);
+    memcpy(p, &t0, 4); memcpy(p + 4, &down, 4); memcpy(p + 8, &t1, 4); memcpy(p + 12, &up, 4); memcpy(p + 16, &from, 4); memcpy(p + 20, &fl, 4);
+    V.plan_fly = 1 + (int)k;
+    if (duck_write(H_PLAN + PLAN_LEN * k, p, PLAN_LEN, "radio plan")) { V.plan_fly = 0; return -1; }
+    memcpy(V.plan[k], p, PLAN_LEN);
+    V.plan_fly = 0;
+    V.dseq = seq;                                                  /* set first: the restore clears it even if this write fails */
+    if (duck_write(H_DUCK, &seq, 4, "duck_seq")) { V.dseq = old; return -1; }
+    V.dn = seq;
+    return 0;
+}
+static void duck_off(void)
+{
+    static const uint32_t z4;
+    if (!D_ON()) return;
+    if (duck_write(H_DUCK, &z4, 4, "duck_seq=0")) die(X_FATAL, "duck_seq=0 was refused");      /* the guard never does */
+    V.dseq = 0;
+}
+/* before a say: down to the floor within its silent lead, up again after its last sample. *t0 = the plan's start; 1 = the radio will drop */
+static int duck_start(uint32_t frames, uint32_t *t0)
+{
+    static const float fl[3] = { 0.5f, 0.25f, 0.125f };
+    uint32_t tk;
+    if (!drop_db) return 0;
+    if (!duck_tick(&tk)) { logf_("radio drop: no mixer tick"); return 0; }
+    *t0 = tk + DUCK_SOON;
+    return !duck_plan(*t0, DUCK_DOWN, *t0 + (frames + 255) / 256 + DUCK_STAY, DUCK_UP, duck_gain(*t0), fl[drop_db / 6 - 1]);
+}
+/* Emma was cut: the radio comes back now, from where it is */
+static void duck_end(const char *why)
+{
+    uint32_t tk, t0;
+    float g;
+    if (!D_ON() || r32(cur_plan() + 4) == 1) return;               /* no plan, or it is one of these */
+    if (!duck_tick(&tk) || (int32_t)(r32(cur_plan() + 8) - (tk + DUCK_SOON)) <= 0) return;      /* already on its way back */
+    t0 = tk + DUCK_SOON;
+    g = duck_gain(t0);
+    if (g < PLAN_GMIN) g = PLAN_GMIN;
+    if (!duck_plan(t0, 1, t0 + 1, DUCK_UP, g, g)) logf_("radio drop: back up now (%s), from gain %.3f at tick %u", why, (double)g, t0);
+}
+static int duck_over(uint32_t tk) { return (int32_t)(tk - plan_end()) >= 0; }
+int voice_ducking(void) { return D_ON() && V.tk_ok && !duck_over(V.tk); }      /* no tick: nobody waits for the radio */
+void voice_radio_drop(int db) { drop_db = db == 6 || db == 12 || db == 18 ? db : 0; }
+
+/* which stations were lowered since the last call: one log line. b = the 256 counters */
+static void duck_counters(const uint8_t *b, const char *where)
+{
+    char t[2][240];
+    size_t n[2] = { 0, 0 };
+    int i;
+    t[0][0] = t[1][0] = 0;
+    for (i = 0; i < 256; i++) {
+        uint32_t v = r32(b + 4 * i), d = v - V.dcnt[i];
+        int k = i >= 128;
+        V.dcnt[i] = v;
+        if (d && n[k] + 32 < sizeof t[k]) n[k] += (size_t)snprintf(t[k] + n[k], sizeof t[k] - n[k], " %d:%u", i, d);
+    }
+    logf_("%s: radio blocks lowered, station:blocks%s; seen, not lowered%s", where, n[0] ? t[0] : " none", n[1] ? t[1] : " none");
 }
 
 /* ---------------------------------------------------------------- says */
@@ -579,7 +749,7 @@ int voice_say(double now, const lb_say *say, int replay)
         fly_lim = -1;
         snprintf(V.slot_key[slot], sizeof V.slot_key[slot], "%s", key);
     }
-    V.staged = 1; V.staged_slot = slot; V.staged_say = say->seq; V.staged_ln = blob_frames; V.staged_replay = replay;
+    V.staged = 1; V.staged_slot = slot; V.staged_say = say->seq; V.staged_ln = blob_frames; V.staged_lead = blob_lead; V.staged_replay = replay;
     snprintf(V.staged_text, sizeof V.staged_text, "%s", say->text);
     logf_("say %u uploaded into slot %d (%.2f s, %.0f ms): %s", say->seq, slot, blob_frames / RATE, 1000 * (plat_now() - now), say->text);
     return 1;
@@ -588,21 +758,32 @@ int voice_say(double now, const lb_say *say, int replay)
 /* say_seq = (n << 8) | slot, only into a HELD hold: hold_state is re-read right before the write */
 static void write_say(void)
 {
-    uint32_t seq;
+    uint32_t seq, t0 = 0, tk = 0;
+    int drop, have_tk;
+    float from;
     if (P.active && !P.done && !P.cut) return;                     /* never over a clip that is still playing */
     if (read_hs() != 2) return;
+    drop = duck_start(V.staged_ln, &t0);
+    if (drop && read_hs() != 2) { duck_end("the hold ended before the say"); return; }
     V.say_n++;
     seq = (V.say_n << 8) | (uint32_t)V.staged_slot;
     memset(&P, 0, sizeof P);
-    P.active = 1; P.say = V.staged_say; P.seq = seq; P.ln = V.staged_ln; P.slot = V.staged_slot;
+    P.active = 1; P.say = V.staged_say; P.seq = seq; P.ln = V.staged_ln; P.lead = V.staged_lead; P.slot = V.staged_slot;
     P.t_write = plat_now();
     V.last_slot = V.staged_slot;
     V.staged = 0;
     w32(V.state + H_SEQ, seq, "say_seq");
+    have_tk = drop && duck_tick(&tk);
     C.says++;
     if (V.staged_replay) C.resays++;
     if (C.say_first_t == 0) C.say_first_t = P.t_write;
     logf_("hold #%d: %s say %u (slot %d, n %u, %.2f s): %s", C.n, V.staged_replay ? "RE-SAY" : "SAY", P.say, P.slot, V.say_n, P.ln / RATE, V.staged_text);
+    if (drop) {
+        from = rf(cur_plan() + 16);
+        logf_("hold #%d: radio drop %d dB, plan %u: ticks %u +%u .. %u +%u, gain %.3f -> %.3f -> 1, lead %u samples; say_seq in the game by tick %+d", C.n,
+              drop_db, V.dseq, t0, r32(cur_plan() + 4), r32(cur_plan() + 8), r32(cur_plan() + 12), (double)from, (double)rf(cur_plan() + 20), P.lead,
+              have_tk ? (int)(tk - t0) : 0);
+    }
     on_said(P.say, rel(P.t_write));
     xmaps();
 }
@@ -630,6 +811,7 @@ static void host_release(double now, const char *reason)
 void voice_release(double now, const char *reason)
 {
     if (!C.on || C.rel_sent || C.abandoned || H(H_STATE) != 2 || !C.setup_done || C.paused || voice_playing(now, NULL)) return;
+    if (voice_ducking()) return;                                   /* at most 1.2 s: after the release the gate may go to SWPC, a jump of the radio */
     host_release(now, reason);
 }
 static void trip_release(double now, const char *why, int dec)
@@ -650,8 +832,71 @@ static void reclassify(double now)
     logf_("hold #%d: the decoder change %.2f s earlier was the game reusing the player (recycle)", C.n, now - C.dec_trip_t);
 }
 
-/* hold_state DONE -> IDLE: every field the cave reads is cleared and read back first (probe finalize_hold) */
-static void rearm(void)
+/* ---------------------------------------------------------------- the resume words (stage 7e, SPEC-9 section 13)
+ * Read by the cave in one place only: a claim (hold_state IDLE) of a line that is past its start. */
+static void resume_clear(const char *why)                          /* wp first: half cleared matches nothing */
+{
+    static const uint64_t z8;
+    if (!V.res_wp && !V.res_buf) return;
+    wverify(V.state + H_RESWP, &z8, 8, "resume_wp=0");
+    wverify(V.state + H_RESBUF, &z8, 8, "resume_buf=0");
+    V.res_wp = V.res_buf = 0;
+    if (why) logf_("resume words cleared (%s)", why);
+}
+static void resume_set(uint64_t wp, uint64_t buf)                  /* only from rearm(), in DONE */
+{
+    V.res_wp = wp; V.res_buf = buf; V.res_t = plat_now();          /* set first: the restore clears them even if a write fails */
+    V.res_ref = H(H_REFUSED); V.res_row = C.row; V.res_told = 0;   /* in DONE the cave refuses nothing: the count stands still until IDLE */
+    gate.res_wp = wp; gate.res_buf = buf;
+    wverify(V.state + H_RESBUF, &buf, 8, "resume_buf");
+    wverify(V.state + H_RESWP, &wp, 8, "resume_wp");
+    gate.res_wp = gate.res_buf = 0;
+}
+/* the cave refused a play "as already begun" while the words were set: say why. Host reads only, once per re-arm: the running plays of the
+ * cave's own table (which player it was) and that player. The position runs on, so the one at the refusal is worked out from its calls since. */
+static void resume_refused(void)
+{
+    static uint8_t e[256 * 32], p[PLAYER_LEN];
+    uint64_t g = xr64(AUDG_H), wp = 0, left;
+    uint32_t tk = g ? xr32(g + 0x1548) : 0, best = 0xFFFFFFFFu, blocks = 0, k = 0, pos, was, b24;
+    double ran;
+    float rate;
+    int i;
+    V.res_told = 1;
+    if (!g) return;
+    xread(V.state + ENT_OFF, e, sizeof e);
+    for (i = 0; i < 256; i++) {                                    /* the play that began last, of those called in the last 0.2 s */
+        const uint8_t *q = e + 32 * i;
+        if (!r64(q) || !r32(q + 0x10) || tk + 2 - r32(q + 0x14) > 40 || r32(q + 0x1C) >= best) continue;
+        best = blocks = r32(q + 0x1C); wp = r64(q); k = r32(q + 0x18);
+    }
+    if (!wp) { logf_("resume refused: the play is over already, no more to see"); return; }
+    if (!readable_now(wp, PLAYER_LEN)) { logf_("resume refused: player %#llx is not readable", ULL(wp)); return; }
+    xread(wp, p, PLAYER_LEN);
+    pos = r32(p + 0x40); b24 = r32(p + 0x24);
+    blocks = blocks > 1 ? blocks - 1 : 0;                          /* calls since the refused one */
+    rate = rf(p + RATE_OFF);
+    ran = 256.0 * blocks * (rate >= 0.0f && rate <= RATE_MAX ? (double)rate : 1.0);
+    was = ran < pos ? pos - (uint32_t)ran : 0;
+    left = row_samples(k) > was ? row_samples(k) - was : 0;
+    logf_("resume refused: player %#llx (wanted %#llx%s), buffer %#llx (wanted %#llx%s), row %u (held: %u), +0x24 %#x (byte 2 = %u, wanted 2%s)",
+          ULL(wp), ULL(V.res_wp), wp == V.res_wp ? "" : ", DIFFERS", ULL(r64(p + 0x80)), ULL(V.res_buf), r64(p + 0x80) == V.res_buf ? "" : ", DIFFERS",
+          k, V.res_row, b24, (b24 >> 16) & 0xFF, ((b24 >> 16) & 0xFF) == 2 ? "" : ", DIFFERS");
+    logf_("resume refused: +0x40 is %u, %u calls after the refusal at rate %.3f; at the refusal about %u of %u, %llu left (wanted %u%s), slot %u",
+          pos, blocks, (double)rate, was, row_samples(k), ULL(left), RESUME_LEFT, left >= RESUME_LEFT ? "" : ", TOO FEW", r16(p + 8));
+}
+static void resume_poll(double now, int want_hold)
+{
+    if (!V.res_wp && !V.res_buf) return;
+    if (!V.res_told && !C.on && H(H_REFUSED) != V.res_ref) resume_refused();
+    if (C.on) { if (C.setup_done || H(H_STATE) != 2) resume_clear("the next claim"); }    /* C.on: a claim after they were written */
+    else if (now - V.res_t >= RESUME_S) resume_clear("10 s without a claim");
+    else if (!want_hold) resume_clear("no line");
+}
+
+/* hold_state DONE -> IDLE: every field the cave reads is cleared and read back first (probe finalize_hold).
+ * wp / buf not 0: the held player is virtual; the cave may claim its line again in the middle */
+static void rearm(uint64_t wp, uint64_t buf)
 {
     static const uint64_t z8;
     read_hb();
@@ -665,6 +910,8 @@ static void rearm(void)
     read_hb();
     if (H(H_REL) || H(H_SEQ) || HQ(H_RBY) || HQ(H_MDONE) || HQ(H_WP)) die(X_FATAL, "re-arm: the hold block did not clear");
     if (xr32(V.state + PSEEN_OFF)) die(X_FATAL, "re-arm: paused_seen did not clear");
+    if (wp && buf) resume_set(wp, buf); else resume_clear(NULL);
+    if (V.mode != HOLD || (V.tk_ok && D_ON() && duck_over(V.tk))) duck_off();      /* a radio that is still coming back does so */
     xwrite(V.state + H_STATE, &z8, 4);                             /* a claim may land at once: 0..4 all read back fine */
     if (read_hs() > 4) die(X_FATAL, "hold_state=0 (re-arm) read-back mismatch");
     xmaps();
@@ -702,11 +949,17 @@ static void finalize_hold(double now, int want_hold, int stopping)
             w32(CENS + 0x10, SWPC, "ver=SWPC");
             V.mode = SWPC;
         }
-        rearm();
+        rearm(C.early && want_hold ? C.wp : 0, C.early && want_hold ? r64(C.snap_p + 0x80) : 0);
         rearm_t = plat_now();
         V.waiting = want_hold;
-        logf_("%s", want_hold ? "re-armed: the next game GPS line will be held" : "re-armed with ver=SWPC (no line): the game keeps its voice");
-    } else if (C.bad_trip) halt("the held player changed in an unknown way");
+        logf_("%s", !want_hold ? "re-armed with ver=SWPC (no line): the game keeps its voice" : V.res_wp
+              ? "re-armed: the next game GPS line will be held, this one too if it comes back in its middle"
+              : "re-armed: the next game GPS line will be held");
+    } else if (C.bad_trip) {
+        /* only the pause word changed, and the cave muted the line to its end: the game may be restored and armed anew */
+        V.soft = C.pause_trip && rby == 1 && !no_mdone && (!C.abandoned || C.complete);
+        halt("the held player changed in an unknown way");
+    }
     else if (!good) { snprintf(msg, sizeof msg, "released by %s field %u: not understood", RBN(rby), rfield); halt(msg); }
     else if (no_mdone) halt("DONE without mute_done: not understood");
     else if (breaker) halt("3 holds in a row were released before Emma spoke");
@@ -718,13 +971,20 @@ static void finalize_hold(double now, int want_hold, int stopping)
         "\"done_to_rearm_ms\": %.1f, \"says\": %d, \"taken\": %d, \"resays\": %d, \"outcome\": \"%s\", \"rel_reason\": \"%s\", \"released_by\": %u, "
         "\"release_field\": %u, \"mute_done\": %u, \"mute_blocks\": %u, \"mute_end_code\": %u, \"cave_cap\": %s, \"complete_at_end\": %s, "
         "\"mute_paused_s\": %.2f, \"paused_resumed\": %s, \"recycle\": %s, \"bad_trip\": %s, \"dec_first\": %s, \"abandon_state\": %d, "
-        "\"abandon_ticks\": %u, \"held_calls\": %u, \"held_blocks\": %u, \"diffs\": %lu}",
+        "\"abandon_ticks\": %u, \"held_calls\": %u, \"held_blocks\": %u, \"diffs\": %lu, \"virtual\": %s, \"from_sample\": %u}",
         C.n, rel(C.t_claim), C.row, row_sid(C.row), (C.released_at != 0 ? C.released_at : now) - C.t_claim,
         MS(C.say_first_t != 0, C.say_first_t - C.t_claim), MS(base_rel != 0, done_t - base_rel), MS(rearm_t != 0, rearm_t - done_t),
         C.says, C.taken_n, C.resays, outcome, C.rel_reason ? C.rel_reason : "", rby, rfield, mdone, mblk, mec, rby == 2 ? "true" : "false",
         C.complete ? "true" : "false", mps_total, C.paused_resumed ? "true" : "false", C.recycle ? "true" : "false",
-        C.bad_trip ? "true" : "false", C.reclassified ? "true" : "false", C.abandon_state, C.abandon_ticks, H(H_CALLS), H(H_BLOCKS), C.diffs);
+        C.bad_trip ? "true" : "false", C.reclassified ? "true" : "false", C.abandon_state, C.abandon_ticks, H(H_CALLS), H(H_BLOCKS), C.diffs,
+        C.early ? "true" : "false", C.pos0);
     log_line(LF_HOLDS, lj);
+    if (C.says && drop_db) {                                       /* after the re-arm: nothing waits for it */
+        static uint8_t dc[4 * 256];
+        xread(V.state + H_DCNT, dc, sizeof dc);
+        snprintf(msg, sizeof msg, "hold #%d", C.n);
+        duck_counters(dc, msg);
+    }
     C.on = 0;
     memset(&P, 0, sizeof P);
 }
@@ -769,10 +1029,12 @@ static void detect_claim(double now)
     C.last_it = C.calls_t = C.mblk_t = C.mute_last = C.mb_adv_t = now;
     C.calls_tick = V.tk; C.calls_tick_ok = V.tk_ok; C.mblk_tick = V.tk; C.mblk_tick_ok = V.tk_ok;
     C.last_rate = 1.0f;
+    C.pos0 = H(I_40);
     if (V.pre_released) { C.rel_sent = 1; C.rel_reason = "no line (switch)"; C.rel_write_t = now; V.pre_released = 0; }
     if (k < 128) V.claimed_n[k]++;
     logf_(">>> HELD #%d: player %#llx slot %u row %u (stream %#x)%s%s", C.n, ULL(C.wp), H(I_SLOT), k, row_sid(k),
           hs == 2 ? "" : " -- already ", hs == 2 ? "" : STN(hs));
+    if (C.pos0 >= CLEAN_START) logf_("hold #%d: claimed in its middle, at sample %u of %u", C.n, C.pos0, row_samples(k));
     if (!V.claimed_once) { V.claimed_once = 1; on_first_claim(); }
 }
 
@@ -809,12 +1071,12 @@ static void periodic(double now)
 
 /* ---------------------------------------------------------------- HELD */
 /* the held player against its snapshot (probe: "the held player: tripwire"). 1 = go to the next iteration */
-static int tripwire(double now, int *pb3)
+static int tripwire(double now, double dt, int *pb3)
 {
     static uint8_t p[PLAYER_LEN], dn[DEC_LEN];
     static char trip[200];
     diffs_t d;
-    int have = 0, dec_trip = 0, prev_recycle = C.recycle;
+    int have = 0, dec_trip = 0, only38 = 0, prev_recycle = C.recycle;
     trip[0] = 0;
     *pb3 = 0;
     if (C.have_p && readable_now(C.wp, PLAYER_LEN)) { xread(C.wp, p, PLAYER_LEN); have = 1; }
@@ -824,9 +1086,9 @@ static int tripwire(double now, int *pb3)
         float rate = rf(p + RATE_OFF);
         diff_words(C.snap_p, p, PLAYER_LEN, &d);
         drop_tolerated(&d);
-        *pb3 = pb == 3;
-        if (((v38 ^ s38) & 0xFFFFFF00u) || (pb != (s38 & 0xFF) && pb != 0 && pb != 3)) d.off[d.n++] = PAUSE_OFF;
-        else if (pb != C.last38) logf_("hold #%d: pause byte %u -> %u (menu %s)", C.n, C.last38, pb, pb == 3 ? "open" : "closed");
+        *pb3 = pause_now(pb, dt);
+        if (((v38 ^ s38) & 0xFFFFFF00u) || (pb != (s38 & 0xFF) && pb > 3)) d.off[d.n++] = PAUSE_OFF;      /* 0..3: see pause_now */
+        else if (pb != C.last38) logf_("hold #%d: pause byte %u -> %u (%s)", C.n, C.last38, pb, pause_text(pb));
         C.last38 = pb;
         if (!(rate >= 0.0f && rate <= RATE_MAX)) d.off[d.n++] = RATE_OFF;
         else if (fabsf(rate - C.last_rate) > 0.01f * fmaxf(fabsf(C.last_rate), 0.001f)) {
@@ -836,6 +1098,8 @@ static int tripwire(double now, int *pb3)
         if (((v114 ^ s114) & 0x0FFFFFFFu) || ((v114 >> 28) != 1 && (v114 >> 28) != 2)) d.off[d.n++] = DBUF_OFF;
         if (d.n) {
             int rc = is_recycle(&d);
+            only38 = d.n == 1 && d.off[0] == PAUSE_OFF;
+            if (only38 && !C.rel_sent) logf_("hold #%d: +0x38 %#x -> %#x", C.n, s38, v38);
             snprintf(trip, sizeof trip, "held player changed at %s%s", offs_text(&d), rc ? " (the game reused the player)" : "");
             if (rc) {
                 C.recycle = 1;
@@ -856,8 +1120,40 @@ static int tripwire(double now, int *pb3)
         read_hb();
         if (H(H_STATE) != 2) { C.recycle = prev_recycle; return 1; }   /* released since: its mute changes the player, not a trip */
         trip_release(now, trip, dec_trip);
+        C.pause_trip = only38;
     }
     return 0;
+}
+
+/* 7e: the game made the held player virtual (slot 0xFFFF, no decoder: a proven recycle) and does not call it. Let go at once
+ * instead of after 2 s, so that the state is IDLE when the line comes back. 1 = abandoned.
+ * The player may come back at any moment here; SPEC-9 section 13 says why every order of its calls and our two writes ends in DONE. */
+static int early_abandon(void)
+{
+    uint8_t p[0x88];
+    uint64_t g;
+    uint32_t tk;
+    if (!C.recycle || C.bad_trip || !C.rel_sent || !C.have_p || C.abandoned || !readable_now(C.wp, PLAYER_LEN)) return 0;
+    g = xr64(AUDG_H);
+    tk = g ? xr32(g + 0x1548) : 0;
+    xread(C.wp, p, sizeof p);                                      /* the player last: as close to the writes as possible */
+    if (!g || r16(p + 8) != 0xFFFF || r64(p + 0x60) || r64(p) != r64(C.snap_p) || !r64(p + 0x80) || r64(p + 0x80) != r64(C.snap_p + 0x80)) {
+        C.virt = 0;
+        return 0;
+    }
+    if (!C.virt || H(H_CALLS) != C.virt_calls) { C.virt = 1; C.virt_tk = tk; C.virt_calls = H(H_CALLS); return 0; }
+    if (tk - C.virt_tk < VIRT_TICKS) return 0;
+    if (!abandon(2, "the held player is virtual (slow motion?) -- letting go, ready for its return", 0, 0, C.virt_tk, 1)) return 0;
+    g = xr64(AUDG_H);
+    C.early = 1;
+    C.gate_tk = g ? xr32(g + 0x1548) : tk;
+    return 1;
+}
+/* a cave call that began before held_wp = 0 could still write DONE. It is over when the mixer tick has moved on twice */
+static int early_gate(void)
+{
+    uint64_t g = xr64(AUDG_H);
+    return g && xr32(g + 0x1548) - C.gate_tk >= GATE_TICKS;
 }
 
 static void held_setup(double now)
@@ -870,7 +1166,7 @@ static void held_setup(double now)
         else if (!C.have_d) trip_release(now, "the held line's decoder is not readable", 0);
     }
     C.last38 = C.have_p ? C.snap_p[PAUSE_OFF] : 0;
-    C.paused = C.last38 == 3;
+    C.paused = pause_now(C.last38, 0);
 }
 
 /* the clip in progress: cut by a menu, served, lost (probe: gate bookkeeping, V4-H3) */
@@ -884,11 +1180,12 @@ static void follow_pass(double now, double dt, int pb3)
         if (pb3 && !P.have_cut) {
             P.have_cut = 1;
             P.cut_pos = seen == P.seq ? pos : 0;
-            done_at = 0.80 * P.ln;
+            done_at = P.lead + 0.80 * (P.ln - P.lead);
             if ((double)P.ln - RESAY_TAIL > done_at) done_at = (double)P.ln - RESAY_TAIL;
             if (P.cut_pos < done_at) P.cut = 1; else P.menu_late = 1;
             logf_("hold #%d: menu opened at %.1f %% of say %u (%s)", C.n, 100.0 * (P.cut_pos < P.ln ? P.cut_pos : P.ln) / P.ln, P.say,
                   P.cut ? "cut early" : "after the instruction");
+            duck_end("menu");
         }
         if (seen == P.seq && H(H_SEQ) == P.seq) {                  /* one read covers say_seen and say_pos */
             if (!P.taken) { P.taken = 1; P.t_taken = now; C.taken_n++; }
@@ -958,7 +1255,11 @@ static int muting(double now)
     if (C.have_p && readable_now(C.wp, 0x68)) {
         xread(C.wp, pb, 0x68);
         intact = !memcmp(pb + 8, C.snap_p + 8, 2) && !memcmp(pb + 0x60, C.snap_p + 0x60, 8);
-        if (intact) mpaused = pb[PAUSE_OFF] == 3;
+        if (intact) mpaused = pause_now(pb[PAUSE_OFF], now - C.mute_last);
+        if (C.pause_trip && C.p38_logged < 8 && (!C.p38_logged || r32(pb + PAUSE_OFF) != C.p38)) {
+            C.p38 = r32(pb + PAUSE_OFF); C.p38_logged++;
+            logf_("hold #%d: +0x38 is %#x while muting%s", C.n, C.p38, intact ? "" : " (the player was reused)");
+        }
     }
     mdt = now - C.mute_last; C.mute_last = now;
     if (!mpaused) C.mute_unp += mdt;
@@ -1066,7 +1367,9 @@ void voice_poll(double now, int want_hold, int stopping)
     if (H(H_STATE) > 4) die(X_FATAL, "hold_state %u", H(H_STATE));
     mixer_tick(now);
     if (now - V.hb_t >= HB_EVERY) heartbeat(now);
+    resume_poll(now, want_hold);
     if (V.stalled) return;
+    if (D_ON() && V.tk_ok && duck_over(V.tk)) duck_off();
     periodic(now);
     detect_claim(now);
     if (!C.on) {
@@ -1080,19 +1383,21 @@ void voice_poll(double now, int want_hold, int stopping)
         uint32_t hc;
         C.last_it = now;
         if (!C.setup_done) { held_setup(now); return; }
-        if (tripwire(now, &pb3)) return;
+        if (tripwire(now, dt, &pb3)) return;
         if (pb3) C.paused = 1;
         else if (C.paused) { C.paused = 0; C.unpause_t = now; }
         follow_pass(now, dt, pb3);
         hc = H(H_CALLS);
-        if (!C.have_calls || hc != C.calls) { C.have_calls = 1; C.calls = hc; C.calls_t = now; C.calls_tick = V.tk; C.calls_tick_ok = V.tk_ok; }
+        if (early_abandon()) read_hb();
+        else if (!C.have_calls || hc != C.calls) { C.have_calls = 1; C.calls = hc; C.calls_t = now; C.calls_tick = V.tk; C.calls_tick_ok = V.tk_ok; }
         else if (!C.abandoned && V.tk_ok && C.calls_tick_ok && now - C.calls_t >= ABANDON_S && V.tk - C.calls_tick >= ABANDON_TICKS)
             if (abandon(2, "the held player has not been called for 2 s while the game runs -- ABANDON", 0, 0, C.calls_tick, 1)) read_hb();
         hs = H(H_STATE);
     }
+    if (P.active && !P.done && (hs != 2 || C.rel_sent || C.abandoned)) duck_end("the hold ended in mid-line");
     if (hs >= 3 && C.released_at == 0 && !C.abandoned) just_released(now);
     if (hs == 3 && !C.abandoned) { muting(now); hs = H(H_STATE); }
-    if (hs == 4) finalize_hold(now, want_hold, stopping);
+    if (hs == 4 && (!C.early || stopping || early_gate())) finalize_hold(now, want_hold, stopping);     /* a stop leaves it in DONE */
 }
 
 double voice_sleep(void)
@@ -1146,9 +1451,9 @@ static int rread(uint64_t a, void *d, size_t n)
 
 static int post_check(void)
 {
-    static const uint32_t zr[14][2] = { { 0x04, 0x10 }, { 0x30, 0x3C }, { 0x40, 0x44 }, { 0x44, 0x50 }, { 0x54, 0x58 }, { 0x60, 0x80 },
-        { 0xA0, 0x100 }, { 0x2100, 0x2200 }, { 0x22A8, 0x3000 }, { 0x3004, 0x3100 }, { 0x4100, 0x4200 }, { 0x43F4, 0x4400 },
-        { 0x45F4, 0x4600 }, { 0x4610, TAB_SZ } };
+    static const uint32_t zr[16][2] = { { 0x04, 0x10 }, { 0x30, 0x3C }, { 0x40, 0x44 }, { 0x44, 0x50 }, { 0x54, 0x58 }, { 0x60, 0x80 },
+        { 0xA0, 0x100 }, { 0x2100, 0x2200 }, { 0x22B8, 0x3000 }, { 0x3004, 0x3100 }, { 0x4100, 0x4200 }, { 0x43F4, 0x4400 },
+        { 0x45F4, 0x4600 }, { 0x4610, H_PLAN }, { H_DUCK + 4, H_DCNT }, { H_DCNT + 0x400, TAB_SZ } };
     static uint8_t st[TAB_SZ], b[0x10000], cv[sizeof CAVE7];
     uint32_t o, k, bad = 0;
     for (o = 0; o < TAB_SZ; o += 0x4000) if (!rread(V.state + o, st + o, 0x4000)) return -1;
@@ -1163,8 +1468,14 @@ static int post_check(void)
     }
     if (!rread(V.code + CAVE_OFF, cv, sizeof cv)) return -1;
     if (memcmp(cv, CAVE7, sizeof cv)) { logf_("post-run check: cave bytes differ"); bad = 1; }
-    for (k = 0; k < 14; k++)
+    for (k = 0; k < 16; k++)
         for (o = zr[k][0]; o < zr[k][1]; o++) if (st[o]) { logf_("post-run check: state +%#x is not zero", o); bad = 1; break; }
+    if ((r64(st + H_RESWP) && r64(st + H_RESWP) != V.res_wp) || (r64(st + H_RESBUF) && r64(st + H_RESBUF) != V.res_buf)) {
+        logf_("post-run check: resume words differ"); bad = 1;     /* zero, or (their clear failed) exactly what we wrote */
+    }
+    if (r32(st + H_DUCK) && r32(st + H_DUCK) != V.dseq) { logf_("post-run check: duck_seq differs"); bad = 1; }
+    for (k = 0; k < 2; k++)
+        if (V.plan_fly != 1 + (int)k && memcmp(st + H_PLAN + PLAN_LEN * k, V.plan[k], PLAN_LEN)) { logf_("post-run check: radio plan %u differs", k); bad = 1; }
     if (memcmp(st + TAB_OFF, ROWS, sizeof ROWS)) { logf_("post-run check: row table differs"); bad = 1; }
     if (r64(st + O_BUFLO) != V.buf_lo || r64(st + O_BUFHI) != V.buf_hi) { logf_("post-run check: buffer range differs"); bad = 1; }
     if ((fly_lim != 0 && r32(st + O_LIM) != V.lims[0]) || r32(st + O_LIM + 4) != 0 || (fly_lim != 1 && r32(st + O_LIM + 8) != V.lims[1])
@@ -1174,14 +1485,16 @@ static int post_check(void)
     logf_("cave counters: calls %u inactive %u noslot %u rej_buf %u rej_prefix %u lost_claim %u full %u noout %u claims_refused %u paused_calls %u",
           r32(st), r32(st + 0x10), r32(st + 0x1C), r32(st + 0x20), r32(st + 0x24), r32(st + 0x28), r32(st + 0x2C), r32(st + 0x50),
           r32(st + H_REFUSED), r32(st + MPC_OFF));
+    if (V.dn) duck_counters(st + H_DCNT, "since then");
     return bad ? 1 : 0;
 }
 
 static int restore_core(int check)
 {
     static const uint32_t z4, one = 1;
-    static const uint64_t genf = GENF;
+    static const uint64_t genf = GENF, z8;
     uint64_t slot = 0;
+    uint8_t rw[16];
     uint32_t hs = 9, ver = 1;
     uint8_t nb[16];
     int ok_ver, ok_vt, calm = 0;
@@ -1195,8 +1508,15 @@ static int restore_core(int check)
         if (!rread(V.code + NONCE_OFF, nb, 16) || memcmp(nb, V.nonce, 16)) {
             logf_("restore: vtable slot %#llx and no nonce: this is not the game we armed, nothing written", ULL(slot));
             dbg_close(&R);
+            V.soft = 0;
             return slot == GENF;
         }
+    }
+    /* the resume words first (also those of a program that died): from here on no line is claimed in its middle */
+    if (rread(V.state + H_RESWP, rw, 16) && (r64(rw) || r64(rw + 8)) && rwrite(V.state + H_RESWP, &z8, 8, "resume_wp=0")
+        && rwrite(V.state + H_RESBUF, &z8, 8, "resume_buf=0")) {
+        V.res_wp = V.res_buf = 0;
+        logf_("restore: resume words cleared");
     }
     if (V.mode == HOLD) {
         /* always release first (also a claim that lands now), then wait until the cave has muted the line */
@@ -1209,6 +1529,11 @@ static int restore_core(int check)
         }
         logf_("restore: hold released, state %s", STN(hs));
     }
+    /* the radio drop last, right before ver = 0 (also that of a program that died): until then a plan ends as it was written */
+    if (rread(V.state + H_DUCK, rw, 4) && r32(rw) && rwrite(V.state + H_DUCK, &z4, 4, "duck_seq=0")) {
+        V.dseq = 0;
+        logf_("restore: radio drop off");
+    }
     ok_ver = rwrite(CENS + 0x10, &z4, 4, "ver=0");
     ok_vt = rwrite(VT, &genf, 8, "vtable");
     if (!rread(CENS + 0x10, &ver, 4) || !rread(VT, &slot, 8)) { ok_ver = 0; ver = 1; }
@@ -1218,6 +1543,7 @@ static int restore_core(int check)
     if (check) {
         int k = post_check();
         logf_("restore: post-run check %s", k == 0 ? "OK" : k < 0 ? "not readable" : "STRAY WRITE?");
+        if (k) V.soft = 0;
         if (k > 0) arena_save(S.pid, V.code, V.state, V.ring, V.nonce, 0);      /* never reuse these arenas */
     }
     dbg_close(&R);

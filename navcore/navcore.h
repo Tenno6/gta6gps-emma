@@ -21,6 +21,7 @@
 #include "phrases.h"
 #include "announcer.h"
 #include "speaker.h"
+#include "business.h"
 
 #define NAV_DEFAULT_ROUTE_CAP 4096    /* max route points; the longest route on the map is ~430 */
 #define NAV_SPEED_HIST 64
@@ -53,6 +54,7 @@ typedef struct {
     nav_announcer_t ann;
     nav_speaker_t sink;
     nav_dest_t dest;
+    const biz_table_t *places;  /* the outlines, NULL = arrivals never name a place */
     int have_dest, have_route, done_flag;
     int ann_start;          /* ST_* or -1 */
     double s;

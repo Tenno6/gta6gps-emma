@@ -343,11 +343,14 @@ int st_approach(int side, double d_m, st_sent *out)
     return ft;
 }
 
-void st_arrived(const char *place, st_sent *out)
+void st_arrived(const char *business, int certain, const char *place, st_sent *out)
 {
     const st_clip *ids[1];
     char sl[96], key[160];
     out->n = 0;
+    ids[0] = business && certain ? part(business) : NULL;
+    if (build(ids, 1, FB_NONE, NAV_NONE, -1, out))
+        return;
     if (place && *place) {
         slug(place, strlen(place), sl);
         snprintf(key, sizeof key, "lib:place/arrived/%s", sl);
@@ -355,6 +358,9 @@ void st_arrived(const char *place, st_sent *out)
         if (build(ids, 1, FB_NONE, NAV_NONE, -1, out))
             return;
     }
+    ids[0] = business ? part(business) : NULL;
+    if (build(ids, 1, FB_NONE, NAV_NONE, -1, out))
+        return;
     ids[0] = part(GAME_ARRIVED);
     build(ids, 1, FB_NONE, NAV_NONE, -1, out);
 }

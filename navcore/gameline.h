@@ -27,7 +27,8 @@ typedef struct {
     int id;
     int has_cor;                    /* a corner call */
     double c0, c1, ct;
-    int own_k, own_extra, at;       /* m.own = decision nodes owned by corner own_k, or node own_extra; at = m.at or -1 */
+    int own_k, own_last, own_extra, at;     /* m.own = decision nodes owned by corners own_k .. own_last, or node own_extra;
+                                             * at = m.at or -1 */
     int same_name;
 } gl_call;
 
@@ -85,8 +86,11 @@ int gl_prefix(const gl_pt *old, int nold, const gl_pt *q, int n, gl_pt *out);
 int gl_build(gl_ctx *x, const gl_pt *q, int n, int use_old, const double *dest_xy, gl_route *rt, double *share);
 void gl_at(const gl_route *rt, double s, double *x, double *y);
 double gl_bearing_at(const gl_route *rt, double s0, double s1);
+double gl_approach(const gl_route *rt, const gl_call *m);   /* the line's heading where the corner of m starts */
 /* D6: map[old id] = new id or -1 */
 void gl_pair(gl_ctx *x, const gl_route *old, double s_old, const gl_route *neu, double s_new, int *map);
+int gl_may_pair(const gl_call *a, const gl_call *b);        /* same class and side */
+double gl_pair_m(const gl_call *a, const gl_call *b);       /* how far apart in the world they may lie */
 double gl_dist2(const gl_pt *a, const gl_pt *b);
 double gl_dist3(const gl_pt *a, const gl_pt *b);
 double gl_py_sum(const double *v, int n);

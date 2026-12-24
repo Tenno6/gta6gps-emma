@@ -70,7 +70,7 @@ void nav_set_destination(nav_t *nav, double x, double y)
 {
     nav->dest.x = x;
     nav->dest.y = y;
-    nav->dest.place = nav_place_at(x, y);
+    nav->dest.place = nav->places ? biz_place_at(nav->places, x, y) : -1;
     nav->have_dest = 1;
     nav->have_route = 0;
     nav->done_flag = 0;

@@ -8,7 +8,7 @@
 enum { MG_OK = 0, MG_STOP, MG_IO, MG_FORMAT };
 typedef struct {
     size_t bytes_read, peak;                /* from the game file; most memory held at once */
-    unsigned nodes, links, names;
+    unsigned nodes, links, names, places;   /* places: bizgen only */
     char why[200];                          /* the reason when the result is not MG_OK */
 } mapgen_t;
 

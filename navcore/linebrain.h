@@ -22,8 +22,10 @@ lb_t *lb_new(const void *graph, size_t graph_len, lb_log_fn log, void *u);     /
 int  lb_tick(lb_t *, const lb_row *, const lb_reading *, int mode, lb_say *out);   /* 1 = say this now */
 int  lb_replay(lb_t *, double now, lb_say *out);    /* a menu cut the last say: re-checked, 1 = say this instead, 0 = no longer valid */
 void lb_busy(lb_t *, double until);                 /* the last say really ends at `until` */
+int  lb_business(lb_t *, const void *table, size_t len);    /* businesses.bin for the arrival lines, kept by the caller; 0 = taken, -1 = not one */
 void lb_reset(lb_t *);                              /* new game launch: as after lb_new, nothing allocated; seq goes on counting */
-int  lb_has_line(const lb_t *);                     /* a line is adopted and a waypoint is set */
+int  lb_has_line(const lb_t *);                     /* there is something to say: a line to a waypoint not yet reached, or a call in the queue */
+int  lb_quiet(const lb_t *);                        /* arrived and said so, the same waypoint still set, the car within 660 ft of it: the game's lines stay held, nothing is said */
 int  lb_finished(const lb_t *);                     /* destination cleared or arrived, nothing playing or waiting */
 double lb_noline_s(const lb_t *);                   /* seconds in a vehicle without an accepted line */
 
